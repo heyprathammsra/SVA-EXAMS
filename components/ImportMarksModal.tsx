@@ -90,6 +90,7 @@ export default function ImportMarksModal({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
     const timer = setTimeout(() => {
       textareaRef.current?.focus();
     }, 50);
@@ -103,7 +104,7 @@ export default function ImportMarksModal({
       clearTimeout(timer);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [onClose]);
+  }, [isOpen, onClose]);
 
   const preview = useMemo(() => {
     if (!rawText.trim()) {
@@ -263,7 +264,7 @@ export default function ImportMarksModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+      className="erp-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4"
     >
       <div
         onDragOver={(e) => {
@@ -272,7 +273,7 @@ export default function ImportMarksModal({
         }}
         onDragLeave={() => setIsDraggingFile(false)}
         onDrop={handleDrop}
-        className={`bg-white border rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-4 sm:p-7 flex flex-col gap-4 sm:gap-5 animate-in zoom-in-95 duration-150 transition-colors ${
+        className={`erp-modal-enter bg-white border rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-4 sm:p-7 flex flex-col gap-4 sm:gap-5 transition-colors ${
           isDraggingFile ? 'border-blue-400 ring-2 ring-blue-500/20' : 'border-slate-200/90'
         }`}
       >

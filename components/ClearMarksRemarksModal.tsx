@@ -40,6 +40,12 @@ export default function ClearMarksRemarksModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    setTargetSection(initialSection);
+    setTargetExam(initialExam);
+    setClearMarks(preset !== 'remarks');
+    setClearRemarks(preset !== 'marks');
+    setClearAttendance(false);
+    setRemoveStudents(false);
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -47,7 +53,7 @@ export default function ClearMarksRemarksModal({
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose]);
+  }, [isOpen, preset, initialSection, initialExam, onClose]);
 
   const classCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -110,7 +116,7 @@ export default function ClearMarksRemarksModal({
     const labels: string[] = [];
     if (clearMarks) labels.push('Marks');
     if (clearRemarks) labels.push('Remarks');
-    if (clearAttendance && labels.length === 0) labels.push('Attendance');
+    if (clearAttendance) labels.push('Attendance');
     if (labels.length === 0) return 'Select Data to Clear';
     return `Clear ${labels.join(' & ')}`;
   })();
@@ -125,9 +131,9 @@ export default function ClearMarksRemarksModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+      className="erp-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4"
     >
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xl w-full max-w-lg p-6 sm:p-7 flex flex-col gap-5 animate-in zoom-in-95 duration-150">
+      <div className="erp-modal-enter bg-white border border-slate-200/90 rounded-2xl shadow-xl w-full max-w-lg p-6 sm:p-7 flex flex-col gap-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-4">
           <div>

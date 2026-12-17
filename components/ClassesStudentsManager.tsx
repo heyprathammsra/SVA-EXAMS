@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Edit2,
@@ -9,8 +9,14 @@ import {
   Users,
   UserPlus,
   FileSpreadsheet,
+  ShieldAlert,
+  RefreshCw,
+  Download,
+  GraduationCap,
+  Search,
 } from 'lucide-react';
 import CustomSelect from '@/components/CustomSelect';
+import StudentDossierModal from '@/components/StudentDossierModal';
 import {
   ClassDefinition,
   GRADE_OPTIONS,
@@ -18,6 +24,14 @@ import {
   StudentReportRow,
 } from '@/lib/report-card-types';
 import { formatClassGradeShortLabel } from '@/lib/erp-persistence';
+import { getAdminAuthHeaders } from '@/lib/auth-client';
+import {
+  buildSequentialRollPatches,
+  PROMOTION_GRADUATE_ACTION,
+  PROMOTION_KEEP_ACTION,
+  type PromotionSectionPreview,
+} from '@/lib/roster-promotion';
+import type { RosterDataAuditReport } from '@/lib/db/roster-audit';
 
 interface ClassesStudentsManagerProps {
   classes: ClassDefinition[];
@@ -39,6 +53,9 @@ interface ClassesStudentsManagerProps {
     attendance?: string;
     attendanceOutOf?: string;
   }) => void;
+  onUpdateStudentsBatch?: (patchesByStudentId: Record<string, Partial<StudentReportRow>>) => void;
+  onPromotionApplied?: () => void;
+  showToast?: (msg: string) => void;
 }
 
 export default function ClassesStudentsManager({
@@ -49,6 +66,9 @@ export default function ClassesStudentsManager({
   onEditClass,
   onDeleteClass,
   onAddStudent,
+  onUpdateStudentsBatch,
+  onPromotionApplied,
+  showToast,
 }: ClassesStudentsManagerProps) {
   // Selected class in the roster dropdown
   const [selectedSection, setSelectedSection] = useState<string>(
@@ -81,6 +101,206 @@ export default function ClassesStudentsManager({
   const [stuWeight, setStuWeight] = useState('');
   const [stuAttPresent, setStuAttPresent] = useState('31');
   const [stuAttOutOf, setStuAttOutOf] = useState('31');
+
+  // Roster Data-Quality Audit modal state
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+  const [auditReport, setAuditReport] = useState<RosterDataAuditReport | null>(null);
+
+  const loadRosterAudit = async () => {
+    setIsLoadingAudit(true);
+    try {
+      const res = await fetch('/api/db/roster-audit', {
+        cache: 'no-store',
+        headers: { ...getAdminAuthHeaders() },
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok && data.report) {
+        setAuditReport(data.report as RosterDataAuditReport);
+      } else {
+        showToast?.(data?.error || 'Could not run roster audit.');
+      }
+    } catch {
+      showToast?.('Network error while running roster audit.');
+    } finally {
+      setIsLoadingAudit(false);
+    }
+  };
+
+  const handleNormalizeClassRolls = (section: string) => {
+    if (!onUpdateStudentsBatch) return;
+    const plan = buildSequentialRollPatches(students, section, 'roll-then-name');
+    if (plan.changes.length === 0) {
+      showToast?.(`Roll numbers in ${section} are already sequential.`);
+      return;
+    }
+    onUpdateStudentsBatch(plan.patchesByStudentId);
+    showToast?.(
+      `Normalized ${plan.changes.length} roll number${plan.changes.length === 1 ? '' : 's'} in ${formatClassGradeShortLabel(classes, section)}`
+    );
+    setTimeout(() => {
+      void loadRosterAudit();
+    }, 350);
+  };
+
+  // Global Cross-Class Student Quick-Lookup state (Phase 78 & 79)
+  const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
+  const [quickSearchQuery, setQuickSearchQuery] = useState('');
+  const [isSearchingStudents, setIsSearchingStudents] = useState(false);
+  const [quickSearchResults, setQuickSearchResults] = useState<
+    Array<{
+      studentId: string;
+      rollNo: string;
+      name: string;
+      admissionNo: string;
+      section: string;
+      gradeLabel: string;
+      fatherName: string;
+      house: string;
+      hasPhoto: boolean;
+    }>
+  >([]);
+  const [dossierStudentId, setDossierStudentId] = useState<string | null>(null);
+
+  const quickSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quickSearchSeqRef = useRef<number>(0);
+
+  const runQuickStudentSearch = async (queryText: string) => {
+    const reqSeq = ++quickSearchSeqRef.current;
+    setIsSearchingStudents(true);
+    try {
+      const params = new URLSearchParams({ q: queryText.trim(), limit: '25' });
+      const res = await fetch(`/api/db/student-search?${params.toString()}`, {
+        cache: 'no-store',
+        headers: { ...getAdminAuthHeaders() },
+      });
+      const data = await res.json().catch(() => null);
+      if (reqSeq !== quickSearchSeqRef.current) return;
+      if (res.ok && data?.ok && Array.isArray(data.results)) {
+        setQuickSearchResults(data.results);
+      }
+    } catch {
+      if (reqSeq === quickSearchSeqRef.current) {
+        showToast?.('Could not search student directory.');
+      }
+    } finally {
+      if (reqSeq === quickSearchSeqRef.current) {
+        setIsSearchingStudents(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (quickSearchTimerRef.current) clearTimeout(quickSearchTimerRef.current);
+    };
+  }, []);
+
+  // Roster CSV Export state
+  const [isExportingRosterCsv, setIsExportingRosterCsv] = useState(false);
+
+  const handleExportRosterCsv = async (sectionOnly?: string) => {
+    setIsExportingRosterCsv(true);
+    try {
+      const params = new URLSearchParams({ mode: 'roster' });
+      if (sectionOnly) params.set('section', sectionOnly);
+      const res = await fetch(`/api/db/roster-export?${params.toString()}`, {
+        cache: 'no-store',
+        headers: { ...getAdminAuthHeaders() },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showToast?.(err?.error || 'Could not export roster CSV.');
+        return;
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get('content-disposition') || '';
+      const match = disp.match(/filename="?([^"]+)"?/i);
+      const fileName = match?.[1] || 'student-roster.csv';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast?.(`Exported ${fileName}`);
+    } catch {
+      showToast?.('Network error while exporting roster CSV.');
+    } finally {
+      setIsExportingRosterCsv(false);
+    }
+  };
+
+  // Academic Year Promotion Wizard state
+  const [isPromoteOpen, setIsPromoteOpen] = useState(false);
+  const [promotionMappings, setPromotionMappings] = useState<Record<string, string>>({});
+  const [promoteNormalizeRolls, setPromoteNormalizeRolls] = useState(true);
+  const [promoteResetAttendance, setPromoteResetAttendance] = useState(false);
+  const [isRunningPromoteDryRun, setIsRunningPromoteDryRun] = useState(false);
+  const [isExecutingPromotion, setIsExecutingPromotion] = useState(false);
+  const [promotionPreview, setPromotionPreview] = useState<{
+    promotedCount: number;
+    graduatedCount: number;
+    keptCount: number;
+    totalBefore: number;
+    totalAfter: number;
+    renumberedCount: number;
+    sectionSummaries: PromotionSectionPreview[];
+  } | null>(null);
+
+  const handleOpenPromoteWizard = () => {
+    const initial: Record<string, string> = {};
+    for (const cls of classes) {
+      initial[cls.section] = PROMOTION_KEEP_ACTION;
+    }
+    setPromotionMappings(initial);
+    setPromotionPreview(null);
+    setPromoteNormalizeRolls(true);
+    setPromoteResetAttendance(false);
+    setIsPromoteOpen(true);
+  };
+
+  const handleRunPromoteRequest = async (dryRun: boolean) => {
+    if (dryRun) setIsRunningPromoteDryRun(true);
+    else setIsExecutingPromotion(true);
+    try {
+      const res = await fetch('/api/db/promote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        body: JSON.stringify({
+          mappings: promotionMappings,
+          normalizeRolls: promoteNormalizeRolls,
+          resetAttendance: promoteResetAttendance,
+          dryRun,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        showToast?.(data?.error || 'Promotion request could not be completed.');
+        return;
+      }
+      if (dryRun) {
+        setPromotionPreview(data.preview);
+      } else {
+        setIsPromoteOpen(false);
+        setPromotionPreview(null);
+        showToast?.(
+          `Promoted ${data.preview?.promotedCount || 0} students & graduated ${data.preview?.graduatedCount || 0}. Safety backup saved.`
+        );
+        onPromotionApplied?.();
+      }
+    } catch {
+      showToast?.('Network error while contacting School Server.');
+    } finally {
+      if (dryRun) setIsRunningPromoteDryRun(false);
+      else setIsExecutingPromotion(false);
+    }
+  };
 
   const countBySection = useMemo(() => {
     const map: Record<string, number> = {};
@@ -172,61 +392,82 @@ export default function ClassesStudentsManager({
   };
 
   return (
-    <div className="bg-white border border-slate-200/85 rounded-2xl px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 lg:gap-4">
-        {/* Identity + Active Class Controls */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between lg:justify-start gap-2.5 lg:gap-3.5 min-w-0 flex-1">
-          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 lg:flex-nowrap lg:shrink-0">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-blue-50/90 border border-blue-100/80 text-blue-600 flex items-center justify-center shrink-0">
-                <Users className="w-3.5 h-3.5" />
-              </div>
-              <div className="flex items-baseline gap-1.5 min-w-0">
-                <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-slate-900 whitespace-nowrap">
-                  Classes & Roster
-                </h2>
-                <span className="text-xs text-slate-300 shrink-0" aria-hidden="true">·</span>
-                <span className="text-xs font-medium text-slate-500 tabular-nums whitespace-nowrap">
-                  {classes.length}
-                  <span className="hidden xl:inline"> classes</span>
-                  <span className="mx-1 text-slate-300">·</span>
-                  {students.length}
-                  <span className="hidden sm:inline"> students</span>
-                </span>
-              </div>
-            </div>
-
-            {/* Mobile/Tablet Quick Add Buttons */}
-            <div className="flex lg:hidden items-center gap-1.5 shrink-0 ml-auto">
-              <button
-                type="button"
-                aria-label="Add Class"
-                onClick={() => {
-                  setAddGrade('Class 6');
-                  setAddSection('');
-                  setIsAddClassOpen(true);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-50 hover:border-slate-300 rounded-xl shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5 text-slate-500" />
-                <span>Class</span>
-              </button>
-              <button
-                type="button"
-                aria-label="Add Student"
-                onClick={() => handleOpenAddStudent(activeClass?.section)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-[0_1px_2px_rgba(37,99,235,0.28),inset_0_1px_0_rgba(255,255,255,0.16)] transition-all duration-150 cursor-pointer whitespace-nowrap"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Student</span>
-              </button>
-            </div>
+    <div className="bg-white border border-slate-200/85 rounded-2xl px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-2.5">
+      {/* Row 1: Identity + Primary Add Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-blue-50/90 border border-blue-100/80 text-blue-600 flex items-center justify-center shrink-0">
+            <Users className="w-3.5 h-3.5" />
           </div>
+          <div className="flex flex-col sm:flex-row sm:items-baseline sm:gap-1.5 min-w-0">
+            <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-slate-900 whitespace-nowrap">
+              Classes &amp; Students
+            </h2>
+            <span className="hidden sm:inline text-xs text-slate-300 shrink-0" aria-hidden="true">·</span>
+            <span className="text-[11px] sm:text-xs font-medium text-slate-500 tabular-nums whitespace-nowrap">
+              {classes.length} {classes.length === 1 ? 'class' : 'classes'}
+              <span className="mx-1.5 text-slate-300">·</span>
+              {students.length} students
+            </span>
+          </div>
+        </div>
 
-          <span className="hidden lg:block h-5 w-px bg-slate-200/80 shrink-0" aria-hidden="true" />
+        {/* Mobile/Tablet Quick Add Buttons */}
+        <div className="flex lg:hidden items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            aria-label="Add Class"
+            onClick={() => {
+              setAddGrade('Class 6');
+              setAddSection('');
+              setIsAddClassOpen(true);
+            }}
+            className="inline-flex items-center gap-1 h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-50 hover:border-slate-300 rounded-xl shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5 text-slate-500" />
+            <span>Class</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Add Student"
+            onClick={() => handleOpenAddStudent(activeClass?.section)}
+            className="inline-flex items-center gap-1 h-9 px-3 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100/80 border border-blue-200/85 rounded-xl transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-blue-600" />
+            <span>Student</span>
+          </button>
+        </div>
 
-          {activeClass ? (
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0 flex-1 lg:flex-initial">
+        {/* Desktop Add Actions */}
+        <div className="hidden lg:flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setAddGrade('Class 6');
+              setAddSection('');
+              setIsAddClassOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white border border-slate-200/90 hover:bg-slate-50 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-slate-500" />
+            <span>Add Class</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOpenAddStudent(activeClass?.section)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100/80 border border-blue-200/85 rounded-xl transition-all duration-150 cursor-pointer active:scale-[0.99] whitespace-nowrap shrink-0"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-blue-600" />
+            <span>Add Student</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Active Class Controls & Roster Utilities */}
+      <div className="pt-2 border-t border-slate-100">
+        {activeClass ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <CustomSelect
                 id="roster-class-select"
                 value={activeClass.section}
@@ -261,10 +502,10 @@ export default function ClassesStudentsManager({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600" />
-                <span>Open Sheet</span>
+                <span>View Students</span>
               </button>
 
-              <div className="inline-flex items-center bg-slate-50/85 border border-slate-200/80 rounded-xl p-0.5 ml-auto sm:ml-0 shrink-0">
+              <div className="inline-flex items-center bg-slate-50/85 border border-slate-200/80 rounded-xl p-0.5 shrink-0">
                 <button
                   type="button"
                   aria-label={`Edit class ${activeClass.section}`}
@@ -295,36 +536,62 @@ export default function ClassesStudentsManager({
                 )}
               </div>
             </div>
-          ) : (
-            <span className="text-xs text-slate-500">
-              No classes yet.
-            </span>
-          )}
-        </div>
 
-        {/* Desktop Add Actions */}
-        <div className="hidden lg:flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setAddGrade('Class 6');
-              setAddSection('');
-              setIsAddClassOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white border border-slate-200/90 hover:bg-slate-50 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5 text-slate-500" />
-            <span>Add Class</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleOpenAddStudent(activeClass?.section)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-all duration-150 cursor-pointer shadow-[0_1px_2px_rgba(37,99,235,0.28),inset_0_1px_0_rgba(255,255,255,0.16)] active:scale-[0.99] whitespace-nowrap shrink-0"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Add Student</span>
-          </button>
-        </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="open-quick-student-search-btn"
+                onClick={() => {
+                  setIsQuickSearchOpen(true);
+                  setQuickSearchQuery('');
+                  void runQuickStudentSearch('');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Search className="w-3.5 h-3.5 text-slate-500" />
+                <span>Find Student</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="open-roster-audit-btn"
+                onClick={() => {
+                  setIsAuditModalOpen(true);
+                  void loadRosterAudit();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ShieldAlert className="w-3.5 h-3.5 text-slate-500" />
+                <span>Audit</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="export-roster-csv-btn"
+                disabled={isExportingRosterCsv}
+                onClick={() => void handleExportRosterCsv()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                <Download className="w-3.5 h-3.5 text-slate-500" />
+                <span>{isExportingRosterCsv ? 'Exporting...' : 'Roster CSV'}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="open-promote-wizard-btn"
+                onClick={handleOpenPromoteWizard}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <GraduationCap className="w-3.5 h-3.5 text-slate-500" />
+                <span>Promote Year</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <span className="text-xs text-slate-500">
+            No classes yet.
+          </span>
+        )}
       </div>
 
       {/* Add Class Modal */}
@@ -746,6 +1013,497 @@ export default function ClassesStudentsManager({
           </div>
         </div>
       )}
+
+      {/* Roster Data-Quality Audit Modal */}
+      {isAuditModalOpen && (
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsAuditModalOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 backdrop-blur-[2px] p-3 sm:p-4 animate-in fade-in duration-150"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Roster Data-Quality Audit"
+            data-testid="roster-audit-modal"
+            className="bg-white border border-slate-200/90 rounded-2xl shadow-[0_24px_60px_-15px_rgba(15,23,42,0.22)] w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200/80">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 tracking-tight">
+                  Roster &amp; Marks Data-Quality Audit
+                </h3>
+                {auditReport && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5 tabular-nums">
+                    <span>
+                      <strong className="text-slate-800">{auditReport.totalStudents}</strong> students across{' '}
+                      <strong className="text-slate-800">{auditReport.totalClasses}</strong> classes
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        auditReport.criticalCount > 0
+                          ? 'text-rose-700 font-medium'
+                          : 'text-emerald-700 font-medium'
+                      }
+                    >
+                      {auditReport.criticalCount} critical issue{auditReport.criticalCount === 1 ? '' : 's'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{auditReport.missingPhotoTotal} missing photos</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{auditReport.missingDobTotal} missing DOB</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadRosterAudit()}
+                  disabled={isLoadingAudit}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingAudit ? 'animate-spin' : ''}`} />
+                  Re-scan
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close roster audit modal"
+                  onClick={() => setIsAuditModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto p-4 space-y-4">
+              {isLoadingAudit && !auditReport ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  Scanning SQLite roster and marks tables...
+                </div>
+              ) : auditReport ? (
+                <>
+                  {auditReport.duplicateRolls.length > 0 && (
+                    <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200/80 space-y-1.5 text-xs">
+                      <div className="font-semibold text-rose-900">
+                        Duplicate Roll Numbers ({auditReport.duplicateRolls.length})
+                      </div>
+                      <div className="space-y-1">
+                        {auditReport.duplicateRolls.slice(0, 12).map((dup, idx) => (
+                          <div
+                            key={`${dup.section}-${dup.rollNo}-${idx}`}
+                            className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-800"
+                          >
+                            <span>
+                              <strong>{formatClassGradeShortLabel(classes, dup.section)}</strong> · Roll{' '}
+                              <span className="font-mono">{dup.rollNo}</span> shared by{' '}
+                              {dup.studentNames.join(', ')}
+                            </span>
+                            {onUpdateStudentsBatch && (
+                              <button
+                                type="button"
+                                onClick={() => handleNormalizeClassRolls(dup.section)}
+                                className="px-2 py-0.5 text-[11px] font-medium text-rose-900 bg-white hover:bg-rose-100 border border-rose-300 rounded-md cursor-pointer whitespace-nowrap"
+                              >
+                                Normalize Rolls (01..N)
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {auditReport.outOfRangeMarks.length > 0 && (
+                    <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200/80 space-y-1.5 text-xs">
+                      <div className="font-semibold text-amber-900">
+                        Out-of-Range Marks ({auditReport.outOfRangeMarks.length})
+                      </div>
+                      <div className="space-y-1 max-h-36 overflow-y-auto">
+                        {auditReport.outOfRangeMarks.slice(0, 20).map((item, idx) => (
+                          <div key={`${item.examId}-${item.studentId}-${item.subject}-${idx}`} className="text-[11px] text-amber-900 tabular-nums">
+                            <strong>{item.examId}</strong> · {item.section} · {item.studentName} ·{' '}
+                            {item.subject}: <strong>{item.mark}</strong> (max {item.maxMarks})
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="border border-slate-200/85 rounded-xl overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200/80 text-[11px] font-semibold text-slate-600">
+                          <th className="py-2.5 px-3 whitespace-nowrap">Class</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Students</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Dup Rolls</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Invalid Marks</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">No Photo</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">No DOB</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">No Parents</th>
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 tabular-nums">
+                        {auditReport.classes.map((cls) => (
+                          <tr key={cls.section} className="hover:bg-slate-50/60">
+                            <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                              {cls.gradeLabel}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-700">{cls.studentCount}</td>
+                            <td
+                              className={`py-2 px-3 text-right ${
+                                cls.duplicateRollsCount > 0 ? 'text-rose-700 font-semibold' : 'text-slate-400'
+                              }`}
+                            >
+                              {cls.duplicateRollsCount}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right ${
+                                cls.outOfRangeMarksCount > 0 ? 'text-amber-700 font-semibold' : 'text-slate-400'
+                              }`}
+                            >
+                              {cls.outOfRangeMarksCount}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-600">{cls.missingPhotoCount}</td>
+                            <td className="py-2 px-3 text-right text-slate-600">{cls.missingDobCount}</td>
+                            <td className="py-2 px-3 text-right text-slate-600">{cls.missingParentsCount}</td>
+                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                {onUpdateStudentsBatch && cls.duplicateRollsCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleNormalizeClassRolls(cls.section)}
+                                    className="text-amber-700 hover:text-amber-900 underline cursor-pointer"
+                                  >
+                                    Fix Rolls
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIsAuditModalOpen(false);
+                                    onOpenClassSheet(cls.section);
+                                  }}
+                                  className="text-blue-600 hover:text-blue-800 hover:underline font-medium cursor-pointer"
+                                >
+                                  Open Class
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              ) : (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  Unable to load roster audit report.
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-2.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-[11px] text-slate-500">
+              <span>Normalizing roll numbers re-sequences 01..N while keeping all marks, photos, and remarks intact.</span>
+              <button
+                type="button"
+                onClick={() => setIsAuditModalOpen(false)}
+                className="px-3 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Academic Year Promotion Wizard Modal */}
+      {isPromoteOpen && (
+        <div
+          data-testid="academic-promotion-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[2px] p-4"
+          onClick={() => !isExecutingPromotion && setIsPromoteOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[88vh] flex flex-col bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200/80 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                  <GraduationCap className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-slate-900 truncate">
+                    Academic Year Class Promotion Wizard
+                  </h3>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    Preview student transitions first. An automatic safety backup snapshot is saved before execution.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isExecutingPromotion}
+                onClick={() => setIsPromoteOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              <div className="border border-slate-200/80 rounded-xl overflow-hidden">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200/80 text-[11px] font-semibold text-slate-600">
+                      <th className="py-2.5 px-3">Current Class</th>
+                      <th className="py-2.5 px-3 text-right">Students</th>
+                      <th className="py-2.5 px-3">Next Academic Year Destination</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {classes.map((cls) => (
+                      <tr key={cls.id}>
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          {formatClassGradeShortLabel(classes, cls.section)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-600">
+                          {countBySection[cls.section] || 0}
+                        </td>
+                        <td className="py-2 px-3">
+                          <select
+                            aria-label={`Promotion target for ${cls.section}`}
+                            value={promotionMappings[cls.section] || PROMOTION_KEEP_ACTION}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setPromotionMappings((prev) => ({ ...prev, [cls.section]: nextVal }));
+                              setPromotionPreview(null);
+                            }}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                          >
+                            <option value={PROMOTION_KEEP_ACTION}>Keep in {cls.section} (No change)</option>
+                            {classes
+                              .filter((target) => target.section !== cls.section)
+                              .map((target) => (
+                                <option key={target.id} value={target.section}>
+                                  Promote to {formatClassGradeShortLabel(classes, target.section)}
+                                </option>
+                              ))}
+                            <option value={PROMOTION_GRADUATE_ACTION}>
+                              Graduate / Archive (Remove from active roster)
+                            </option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={promoteNormalizeRolls}
+                    onChange={(e) => {
+                      setPromoteNormalizeRolls(e.target.checked);
+                      setPromotionPreview(null);
+                    }}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Auto-normalize roll numbers (01..N) in promoted classes</span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={promoteResetAttendance}
+                    onChange={(e) => {
+                      setPromoteResetAttendance(e.target.checked);
+                      setPromotionPreview(null);
+                    }}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Reset annual attendance fields for the new year</span>
+                </label>
+              </div>
+
+              {promotionPreview && (
+                <div
+                  data-testid="promotion-dryrun-preview"
+                  className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2.5"
+                >
+                  <div className="text-xs font-semibold text-slate-900">
+                    Dry-Run Preview (No Changes Applied Yet)
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
+                    <div>
+                      <span className="text-slate-500">Promoted:</span>{' '}
+                      <strong className="text-emerald-700">{promotionPreview.promotedCount}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Graduated:</span>{' '}
+                      <strong className="text-amber-700">{promotionPreview.graduatedCount}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Unchanged:</span>{' '}
+                      <strong className="text-slate-800">{promotionPreview.keptCount}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Rolls Renumbered:</span>{' '}
+                      <strong className="text-slate-800">{promotionPreview.renumberedCount}</strong>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-600 tabular-nums">
+                    Active roster size: {promotionPreview.totalBefore} →{' '}
+                    <strong>{promotionPreview.totalAfter}</strong> students.
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={isExecutingPromotion}
+                onClick={() => setIsPromoteOpen(false)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="promotion-dryrun-btn"
+                  disabled={isRunningPromoteDryRun || isExecutingPromotion}
+                  onClick={() => void handleRunPromoteRequest(true)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {isRunningPromoteDryRun ? 'Calculating...' : 'Preview Dry Run'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="promotion-execute-btn"
+                  disabled={
+                    !promotionPreview ||
+                    (promotionPreview.promotedCount === 0 && promotionPreview.graduatedCount === 0) ||
+                    isExecutingPromotion
+                  }
+                  onClick={() => void handleRunPromoteRequest(false)}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                >
+                  {isExecutingPromotion
+                    ? 'Executing & Saving Backup...'
+                    : 'Execute Promotion (Auto-Backup)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Cross-Class Student Quick Lookup Modal */}
+      {isQuickSearchOpen && (
+        <div
+          data-testid="quick-student-search-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[2px] p-4"
+          onClick={() => setIsQuickSearchOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[82vh] flex flex-col bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200/80 flex items-center gap-2">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                type="text"
+                autoFocus
+                data-testid="quick-student-search-input"
+                value={quickSearchQuery}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setQuickSearchQuery(val);
+                  if (quickSearchTimerRef.current) clearTimeout(quickSearchTimerRef.current);
+                  quickSearchTimerRef.current = setTimeout(() => {
+                    void runQuickStudentSearch(val);
+                  }, 180);
+                }}
+                placeholder="Search any student by name, roll no, admission no, parent, or house..."
+                className="flex-1 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setIsQuickSearchOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              {isSearchingStudents && quickSearchResults.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">Searching school directory...</div>
+              ) : quickSearchResults.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  No students matched &ldquo;{quickSearchQuery}&rdquo;.
+                </div>
+              ) : (
+                quickSearchResults.map((stu) => (
+                  <div
+                    key={stu.studentId}
+                    className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 truncate">
+                        {stu.name}
+                        <span className="ml-2 font-normal text-slate-500 tabular-nums">
+                          Roll {stu.rollNo || '—'} · {stu.gradeLabel}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {stu.fatherName ? `Parent: ${stu.fatherName}` : 'Parent not listed'}
+                        {stu.admissionNo ? ` · Adm ${stu.admissionNo}` : ''}
+                        {stu.house ? ` · ${stu.house}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsQuickSearchOpen(false);
+                          setDossierStudentId(stu.studentId);
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        Transcript
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsQuickSearchOpen(false);
+                          onOpenClassSheet(stu.section);
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        Open Class
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <StudentDossierModal
+        studentId={dossierStudentId}
+        onClose={() => setDossierStudentId(null)}
+        showToast={showToast}
+      />
     </div>
   );
 }

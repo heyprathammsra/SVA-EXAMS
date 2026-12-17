@@ -6,6 +6,7 @@ import {
 import {
   ExamBreakdownsStore,
   ExamMarksStore,
+  ExamRemarksStore,
   removeStudentFromErpStores,
 } from './erp-persistence';
 
@@ -55,12 +56,14 @@ export function applyClearErpData(params: {
   examConfigs: Record<string, ExamConfig>;
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore?: ExamRemarksStore;
   selectedStudentId: string;
   options: ClearDataOptions;
 }): {
   students: StudentReportRow[];
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore: ExamRemarksStore;
   selectedStudentId: string;
   clearedStudentsCount: number;
   summaryMessage: string;
@@ -71,6 +74,7 @@ export function applyClearErpData(params: {
     examConfigs,
     examMarksStore,
     examBreakdownsStore,
+    examRemarksStore = {},
     selectedStudentId,
     options,
   } = params;
@@ -88,6 +92,7 @@ export function applyClearErpData(params: {
       students,
       examMarksStore,
       examBreakdownsStore,
+      examRemarksStore,
       selectedStudentId,
       clearedStudentsCount: 0,
       summaryMessage: 'No students matched the selected class.',
@@ -102,10 +107,12 @@ export function applyClearErpData(params: {
 
     let nextMarksStore: ExamMarksStore = examMarksStore;
     let nextBreakdownsStore: ExamBreakdownsStore = examBreakdownsStore;
+    let nextRemarksStore: ExamRemarksStore = examRemarksStore;
 
     if (isAllClasses) {
       nextMarksStore = {};
       nextBreakdownsStore = {};
+      nextRemarksStore = {};
     } else {
       targetIds.forEach((stuId) => {
         const cleaned = removeStudentFromErpStores(
@@ -115,6 +122,14 @@ export function applyClearErpData(params: {
         );
         nextMarksStore = cleaned.examMarksStore;
         nextBreakdownsStore = cleaned.examBreakdownsStore;
+      });
+      nextRemarksStore = {};
+      Object.entries(examRemarksStore || {}).forEach(([exId, byStu]) => {
+        const copied = { ...(byStu || {}) };
+        targetIds.forEach((stuId) => {
+          delete copied[stuId];
+        });
+        nextRemarksStore[exId] = copied;
       });
     }
 
@@ -128,6 +143,7 @@ export function applyClearErpData(params: {
       students: nextStudents,
       examMarksStore: nextMarksStore,
       examBreakdownsStore: nextBreakdownsStore,
+      examRemarksStore: nextRemarksStore,
       selectedStudentId: nextSelectedStudentId,
       clearedStudentsCount: targetIds.size,
       summaryMessage: `Removed ${targetIds.size} student${targetIds.size === 1 ? '' : 's'} from ${scopeText} (classes & exam settings kept)`,
@@ -141,6 +157,7 @@ export function applyClearErpData(params: {
           ...Object.keys(examConfigs),
           ...Object.keys(examMarksStore),
           ...Object.keys(examBreakdownsStore),
+          ...Object.keys(examRemarksStore),
           activeExamId,
         ]
       : [options.targetExam]
@@ -148,6 +165,8 @@ export function applyClearErpData(params: {
 
   const shouldClearActiveExamMarks =
     options.clearMarks && examIdsToClear.has(activeExamId);
+  const shouldClearActiveExamRemarks =
+    options.clearRemarks && examIdsToClear.has(activeExamId);
 
   const nextStudents = students.map((st) => {
     if (!targetIds.has(st.id)) return st;
@@ -160,9 +179,9 @@ export function applyClearErpData(params: {
     const nextBreakdowns: Record<string, SubjectBreakdown> | undefined =
       shouldClearActiveExamMarks ? {} : st.breakdowns;
 
-    const nextCustomRemarks = options.clearRemarks ? '' : st.customRemarks;
-    const nextSubjectRemarks = options.clearRemarks ? {} : st.subjectRemarks;
-    const nextLegacyRemarks = options.clearRemarks
+    const nextCustomRemarks = shouldClearActiveExamRemarks ? '' : st.customRemarks;
+    const nextSubjectRemarks = shouldClearActiveExamRemarks ? {} : st.subjectRemarks;
+    const nextLegacyRemarks = shouldClearActiveExamRemarks
       ? ''
       : (st as { remarks?: string }).remarks;
     const nextAttendance = options.clearAttendance ? '' : st.attendance;
@@ -180,6 +199,7 @@ export function applyClearErpData(params: {
 
   let nextMarksStore = examMarksStore;
   let nextBreakdownsStore = examBreakdownsStore;
+  let nextRemarksStore = examRemarksStore;
 
   if (options.clearMarks) {
     nextMarksStore = { ...examMarksStore };
@@ -222,6 +242,18 @@ export function applyClearErpData(params: {
     });
   }
 
+  if (options.clearRemarks) {
+    nextRemarksStore = { ...examRemarksStore };
+    examIdsToClear.forEach((exId) => {
+      const existingRemMap = examRemarksStore[exId] || {};
+      const updatedRemMap = { ...existingRemMap };
+      targetIds.forEach((stuId) => {
+        updatedRemMap[stuId] = { customRemarks: '', subjectRemarks: {} };
+      });
+      nextRemarksStore[exId] = updatedRemMap;
+    });
+  }
+
   const clearedParts: string[] = [];
   if (options.clearMarks) clearedParts.push('marks');
   if (options.clearRemarks) clearedParts.push('remarks');
@@ -233,9 +265,9 @@ export function applyClearErpData(params: {
     ? `all ${targetIds.size} students`
     : `${targetIds.size} students in ${options.targetSection}`;
   const examText =
-    options.clearMarks && isAllExams
+    (options.clearMarks || options.clearRemarks) && isAllExams
       ? ' across all exams'
-      : options.clearMarks
+      : options.clearMarks || options.clearRemarks
       ? ` for ${options.targetExam}`
       : '';
 
@@ -243,6 +275,7 @@ export function applyClearErpData(params: {
     students: nextStudents,
     examMarksStore: nextMarksStore,
     examBreakdownsStore: nextBreakdownsStore,
+    examRemarksStore: nextRemarksStore,
     selectedStudentId,
     clearedStudentsCount: targetIds.size,
     summaryMessage: `Cleared ${partsText} for ${scopeText}${examText}`,

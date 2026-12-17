@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { AlertCircle, Download, Upload } from 'lucide-react';
 import CustomSelect from '@/components/CustomSelect';
 import { ClassDefinition, StudentReportRow } from '@/lib/report-card-types';
@@ -104,7 +103,7 @@ export default function BulkAddStudentsModal({
   const handleLoadSpreadsheetFile = async (file: File) => {
     setFileError(null);
     try {
-      const buffer = await file.arrayBuffer();
+      const [XLSX, buffer] = await Promise.all([import('xlsx'), file.arrayBuffer()]);
       const workbook = XLSX.read(buffer, { type: 'array' });
       const firstSheetName = workbook.SheetNames[0];
       if (!firstSheetName) {
@@ -145,7 +144,8 @@ export default function BulkAddStudentsModal({
     }
   };
 
-  const handleDownloadSample = () => {
+  const handleDownloadSample = async () => {
+    const XLSX = await import('xlsx');
     const outOf = defaultOutOf || '31';
     const sampleRows = [
       [
@@ -190,7 +190,7 @@ export default function BulkAddStudentsModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+      className="erp-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4"
     >
       <div
         onDragOver={(e) => {
@@ -199,7 +199,7 @@ export default function BulkAddStudentsModal({
         }}
         onDragLeave={() => setIsDraggingFile(false)}
         onDrop={handleDrop}
-        className={`bg-white border rounded-2xl shadow-xl w-full max-w-2xl p-6 sm:p-7 flex flex-col gap-5 animate-in zoom-in-95 duration-150 transition-colors ${
+        className={`erp-modal-enter bg-white border rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-4 sm:p-7 flex flex-col gap-4 sm:gap-5 transition-colors ${
           isDraggingFile ? 'border-blue-400 ring-2 ring-blue-500/20' : 'border-slate-200/90'
         }`}
       >

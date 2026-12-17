@@ -6,7 +6,6 @@ import {
   StudentReportRow,
   InternalComponentConfig,
   SubjectBreakdown,
-  getDefaultSubjectComponents,
   generateDefaultBreakdown,
   getEffectiveExamConfigForClass,
   computeStudentResult,
@@ -15,6 +14,19 @@ import {
   hasCsInPtExam,
   gradeToRoman,
 } from '@/lib/report-card-types';
+import {
+  orderSubjectsForConsolidated,
+  computeCbseGrade,
+  resolveSubjectComponentsForExport,
+  formatComponentColumnHeader,
+} from '@/lib/excel-export-helpers';
+
+export {
+  orderSubjectsForConsolidated,
+  computeCbseGrade,
+  resolveSubjectComponentsForExport,
+  formatComponentColumnHeader,
+};
 
 /**
  * Maps section name to Roman numeral class header matching reference sheet:
@@ -111,132 +123,10 @@ export function orderSubjectsLikeReferenceSheet(subjects: SubjectConfig[]): Subj
 }
 
 /**
- * Orders subjects to match the exact sequence in Consolidated Sheet (1QMuO9-8j9TM-b8zWW_5kIL8rjzwNJBIvSmH6uU9SPmk):
- * ENGLISH, HINDI, MARATHI, MATHS, SCIENCE, SOCIAL SCIENCE, COMPUTER SCIENCE
- */
-export function orderSubjectsForConsolidated(subjects: SubjectConfig[]): SubjectConfig[] {
-  const orderRank: Record<string, number> = {
-    english: 1,
-    hindi: 2,
-    marathi: 3,
-    maths: 4,
-    mathematics: 4,
-    science: 5,
-    'social science': 6,
-    ss: 6,
-    'computer science': 7,
-    cs: 7,
-  };
-  return [...subjects].sort((a, b) => {
-    const rA = orderRank[a.name.trim().toLowerCase()] ?? 99;
-    const rB = orderRank[b.name.trim().toLowerCase()] ?? 99;
-    return rA - rB;
-  });
-}
-
-/**
- * Computes standard CBSE 9-point scale letter grade based on percentage / marks out of 100
- */
-export function computeCbseGrade(scoreOutOf100: number): string {
-  if (scoreOutOf100 >= 91) return 'A1';
-  if (scoreOutOf100 >= 81) return 'A2';
-  if (scoreOutOf100 >= 71) return 'B1';
-  if (scoreOutOf100 >= 61) return 'B2';
-  if (scoreOutOf100 >= 51) return 'C1';
-  if (scoreOutOf100 >= 41) return 'C2';
-  if (scoreOutOf100 >= 32) return 'D';
-  if (scoreOutOf100 >= 20) return 'E1';
-  return 'E2';
-}
-
-/**
  * Excel IF formula for CBSE grade matching demo sheet 1QMuO9-8j9TM-b8zWW_5kIL8rjzwNJBIvSmH6uU9SPmk
  */
 export function getCbseGradeFormula(cellRef: string): string {
   return `IF(${cellRef}>=91,"A1",IF(${cellRef}>=81,"A2",IF(${cellRef}>=71,"B1",IF(${cellRef}>=61,"B2",IF(${cellRef}>=51,"C1",IF(${cellRef}>=41,"C2",IF(${cellRef}>=32,"D",IF(${cellRef}>=20,"E1","E2"))))))))`;
-}
-
-/**
- * Resolves the assessment components for a subject to match the reference sheet columns
- */
-export function resolveSubjectComponentsForExport(
-  sub: SubjectConfig,
-  examCode: string,
-  sampleBreakdown?: SubjectBreakdown
-): InternalComponentConfig[] {
-  const lower = sub.name.trim().toLowerCase();
-  const isSummative =
-    examCode.toUpperCase().startsWith('SA') || (sub.maxMarks || 100) === 100;
-
-  if (!isSummative && (!sub.components || sub.components.length <= 1)) {
-    return [
-      {
-        key: 'writtenExam',
-        label: examCode,
-        maxMarks: sub.maxMarks || 20,
-        isMainExam: true,
-      },
-    ];
-  }
-
-  // Check if Hindi has Listening/Speaking/Project breakdown
-  if (
-    lower === 'hindi' &&
-    sampleBreakdown &&
-    (sampleBreakdown.listening !== undefined ||
-      sampleBreakdown.speaking !== undefined ||
-      sampleBreakdown.project !== undefined)
-  ) {
-    // Only use default Hindi 4-part split if user didn't customize Hindi to something else
-    const isGeneric5Part =
-      sub.components &&
-      sub.components.length === 5 &&
-      sub.components[0]?.key === 'penPaper';
-    if (!sub.components || sub.components.length === 0 || isGeneric5Part) {
-      return getDefaultSubjectComponents('Hindi', examCode);
-    }
-  }
-
-  // Check if Computer Science has 20m Practicals + 80m Written breakdown
-  if (
-    (lower === 'computer science' || lower === 'cs') &&
-    sampleBreakdown &&
-    sampleBreakdown.internalMarks !== undefined
-  ) {
-    const isGeneric5Part =
-      sub.components &&
-      sub.components.length === 5 &&
-      sub.components[0]?.key === 'penPaper';
-    if (!sub.components || sub.components.length === 0 || isGeneric5Part) {
-      return getDefaultSubjectComponents('Computer Science', examCode);
-    }
-  }
-
-  if (sub.components && sub.components.length > 0) {
-    return sub.components;
-  }
-
-  return getDefaultSubjectComponents(sub.name, examCode);
-}
-
-/**
- * Formats a component column header in Row 4 to match the reference sheet:
- * e.g. "PEN PAPER TEST 5", "MULTIPLE ASSESSMENTS 5", "SA -1 80"
- */
-export function formatComponentColumnHeader(
-  comp: InternalComponentConfig,
-  examCode: string
-): string {
-  const rawLabel = (comp.label || examCode).trim().toUpperCase();
-  if (comp.isMainExam) {
-    if (rawLabel === 'SA-1' || rawLabel === 'SA -1' || rawLabel === 'SA-1 MAIN EXAM') {
-      return `SA -1 ${comp.maxMarks}`;
-    }
-    if (rawLabel === 'SA-2' || rawLabel === 'SA -2' || rawLabel === 'SA-2 MAIN EXAM') {
-      return `SA -2 ${comp.maxMarks}`;
-    }
-  }
-  return `${rawLabel} ${comp.maxMarks}`;
 }
 
 /**

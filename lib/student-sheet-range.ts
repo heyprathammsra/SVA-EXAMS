@@ -118,6 +118,9 @@ export function normalizeSheetDateValue(raw?: string): string {
 export function normalizeSheetHouseValue(raw?: string): string | null {
   const cleaned = (raw || '').trim().toLowerCase();
   if (!cleaned) return null;
+  if (cleaned === 'pratapgad' || 'pratapgad'.startsWith(cleaned)) {
+    return 'Torna';
+  }
   const exact = SVA_SCHOOL_HOUSES.find((h) => h.toLowerCase() === cleaned);
   if (exact) return exact;
   const prefixMatches = SVA_SCHOOL_HOUSES.filter((h) =>

@@ -4,12 +4,23 @@ import {PHASE_DEVELOPMENT_SERVER} from 'next/constants';
 const nextConfig = (phase: string): NextConfig => ({
   distDir: phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next',
   devIndicators: false,
+  compress: true,
   reactStrictMode: true,
   eslint: {
     ignoreDuringBuilds: true,
   },
   typescript: {
     ignoreBuildErrors: false,
+  },
+  productionBrowserSourceMaps: false,
+  serverExternalPackages: ['node:sqlite'],
+  experimental: {
+    optimizePackageImports: ['lucide-react'],
+    webpackBuildWorker: true,
+    preloadEntriesOnStart: false,
+    memoryBasedWorkersCount: true,
+    cpus: 1,
+    workerThreads: false,
   },
   // Allow access to remote image placeholder.
   images: {
@@ -23,11 +34,21 @@ const nextConfig = (phase: string): NextConfig => ({
     ],
   },
   output: 'standalone',
-  transpilePackages: ['motion'],
   webpack: (config, {dev}) => {
+    if (dev) {
+      config.devtool = false;
+      // Keep module and chunk IDs deterministic across on-demand route compilations
+      // so client-side navigation never hits undefined webpack module factories.
+      config.optimization = {
+        ...config.optimization,
+        moduleIds: 'named',
+        chunkIds: 'named',
+      };
+    }
     // HMR is disabled in AI Studio via DISABLE_HMR env var.
     // Do not modify—file watching is disabled to prevent flickering during agent edits.
     if (dev && process.env.DISABLE_HMR === 'true') {
+      config.cache = false;
       config.watchOptions = {
         ignored: /.*/,
       };
@@ -36,6 +57,12 @@ const nextConfig = (phase: string): NextConfig => ({
   },
   async headers() {
     return [
+      {
+        source: '/sw.js',
+        headers: [
+          { key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' },
+        ],
+      },
       {
         source: '/(.*)',
         headers: [

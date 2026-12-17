@@ -1,14 +1,25 @@
-import { createHmac, createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import {
+  createHmac,
+  createHash,
+  randomBytes,
+  scrypt,
+  scryptSync,
+  timingSafeEqual,
+} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getSchoolDb } from './db';
 import {
+  CO_SCHOLASTIC_SPECIALIST_SUBJECT_LABEL,
   DEFAULT_TEACHER_PRATHAM_PROFILE,
   normalizeTeacherProfile,
   removeSectionFromTeacherProfile,
   renameSectionInTeacherProfile,
   renameSubjectInTeacherProfile,
+  sanitizeAllowedCoScholasticKeys,
   TeacherClassSubjectAssignment,
   TeacherProfile,
+  TeacherType,
 } from './teacher-permissions';
 
 export type UserRole = 'admin' | 'teacher';
@@ -19,6 +30,7 @@ export const DEFAULT_ADMIN_PASSWORD = 'sva0pass';
 export const DEFAULT_TEACHER_USERNAME = 'pratham';
 export const DEFAULT_TEACHER_PASSWORD = 'sva#2026';
 export const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 8; // 8 hours
+export const REMEMBER_ME_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 export interface AuthSessionPayload {
   sub: string;
@@ -26,6 +38,7 @@ export interface AuthSessionPayload {
   iat: number;
   exp: number;
   jti: string;
+  rm?: boolean;
 }
 
 export interface AuthVerificationResult {
@@ -101,6 +114,18 @@ export function derivePasswordKey(password: string): Buffer {
   return scryptSync(password, SCRYPT_SALT, 32);
 }
 
+export function derivePasswordKeyAsync(password: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, SCRYPT_SALT, 32, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(derivedKey);
+    });
+  });
+}
+
 function getCachedStaticPasswordKey(expected: string): Buffer {
   let cached = derivedStaticKeyCache.get(expected);
   if (!cached) {
@@ -111,6 +136,26 @@ function getCachedStaticPasswordKey(expected: string): Buffer {
     derivedStaticKeyCache.set(expected, cached);
   }
   return cached;
+}
+
+async function getCachedStaticPasswordKeyAsync(expected: string): Promise<Buffer> {
+  let cached = derivedStaticKeyCache.get(expected);
+  if (!cached) {
+    cached = await derivePasswordKeyAsync(expected);
+    if (derivedStaticKeyCache.size > 8) {
+      derivedStaticKeyCache.clear();
+    }
+    derivedStaticKeyCache.set(expected, cached);
+  }
+  return cached;
+}
+
+// Pre-warm the configured admin key asynchronously off the main thread so the
+// very first sign-in after boot never pays for two back-to-back scrypt derivations.
+if (typeof setImmediate === 'function') {
+  setImmediate(() => {
+    void getCachedStaticPasswordKeyAsync(getConfiguredAdminPassword()).catch(() => {});
+  });
 }
 
 export function hashPasswordHex(password: string): string {
@@ -171,41 +216,69 @@ function stripPasswordHash(account: StoredTeacherAccount): TeacherProfile {
   return profile;
 }
 
+function normalizeStoredTeacherList(rawList: unknown[]): StoredTeacherAccount[] {
+  const valid: StoredTeacherAccount[] = [];
+  for (const item of rawList) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as any).username === 'string' &&
+      typeof (item as any).passwordHashHex === 'string'
+    ) {
+      const rec = item as any;
+      const normalized = normalizeTeacherProfile({
+        id: rec.id,
+        name: rec.name || rec.username,
+        username: rec.username,
+        teacherType: rec.teacherType,
+        allowedCoScholasticKeys: rec.allowedCoScholasticKeys,
+        assignedSubject: rec.assignedSubject || 'Science',
+        assignedClasses: rec.assignedClasses,
+        classTeacherOf: rec.classTeacherOf,
+        assignments: rec.assignments,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+      });
+      valid.push({
+        ...normalized,
+        passwordHashHex: rec.passwordHashHex,
+      });
+    }
+  }
+  return valid;
+}
+
 export function loadStoredTeacherAccounts(env: NodeJS.ProcessEnv = process.env): StoredTeacherAccount[] {
+  // 1. Primary authoritative store: local School Server SQLite database
+  try {
+    const db = getSchoolDb();
+    const dbRows = db.listTeacherAccounts();
+    if (dbRows.length > 0) {
+      const valid = normalizeStoredTeacherList(dbRows);
+      if (valid.length > 0) {
+        inMemoryTeacherStore = valid;
+        return valid;
+      }
+    }
+  } catch {
+    // Fall through to legacy JSON migration or in-memory fallback
+  }
+
+  // 2. Automatic one-time migration from legacy .data/erp-users.json into SQLite
   try {
     const usersFile = getUsersFilePath();
     if (fs.existsSync(usersFile)) {
       const raw = fs.readFileSync(usersFile, 'utf8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        const valid: StoredTeacherAccount[] = [];
-        for (const item of parsed) {
-          if (
-            item &&
-            typeof item === 'object' &&
-            typeof item.username === 'string' &&
-            typeof item.passwordHashHex === 'string'
-          ) {
-            const normalized = normalizeTeacherProfile({
-              id: item.id,
-              name: item.name || item.username,
-              username: item.username,
-              assignedSubject: item.assignedSubject || 'Science',
-              assignedClasses: item.assignedClasses,
-              classTeacherOf: item.classTeacherOf,
-              assignments: item.assignments,
-              createdAt: item.createdAt,
-              updatedAt: item.updatedAt,
-            });
-            valid.push({
-              ...normalized,
-              passwordHashHex: item.passwordHashHex,
-            });
-          }
-        }
-        // Only seed default 'pratham' if the file has zero valid accounts
+        const valid = normalizeStoredTeacherList(parsed);
         if (valid.length === 0) {
           valid.push(createDefaultPrathamAccount(env));
+        }
+        try {
+          getSchoolDb().replaceTeacherAccounts(valid);
+        } catch {
+          // Non-fatal if DB unavailable in restricted env
         }
         inMemoryTeacherStore = valid;
         return valid;
@@ -214,26 +287,23 @@ export function loadStoredTeacherAccounts(env: NodeJS.ProcessEnv = process.env):
   } catch {
     // Fallback to in-memory or default seed
   }
+
   if (inMemoryTeacherStore && inMemoryTeacherStore.length > 0) {
     return inMemoryTeacherStore;
   }
   const initial = [createDefaultPrathamAccount(env)];
+  try {
+    getSchoolDb().replaceTeacherAccounts(initial);
+  } catch {
+    // Non-fatal if DB unavailable in restricted env
+  }
   inMemoryTeacherStore = initial;
   return initial;
 }
 
 function saveStoredTeacherAccounts(accounts: StoredTeacherAccount[]): void {
   inMemoryTeacherStore = accounts;
-  try {
-    const dataDir = path.join(process.cwd(), '.data');
-    fs.mkdirSync(dataDir, { recursive: true });
-    const usersFile = getUsersFilePath();
-    const tmpFile = `${usersFile}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(accounts, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, usersFile);
-  } catch {
-    // In-memory store still holds latest accounts
-  }
+  getSchoolDb().replaceTeacherAccounts(accounts);
 }
 
 export function getStoredTeacherAccountsForBackup(
@@ -261,6 +331,8 @@ export function restoreTeacherAccountsFromBackup(
         id: item.id,
         name: item.name || item.username,
         username: item.username,
+        teacherType: item.teacherType,
+        allowedCoScholasticKeys: item.allowedCoScholasticKeys,
         assignedSubject: item.assignedSubject || 'Science',
         assignedClasses: item.assignedClasses,
         classTeacherOf: item.classTeacherOf,
@@ -289,6 +361,8 @@ function getTeachersRosterDigest(accounts: StoredTeacherAccount[]): string {
         id: u.id,
         username: u.username,
         name: u.name,
+        teacherType: u.teacherType || 'academic',
+        allowedCoScholasticKeys: [...(u.allowedCoScholasticKeys || [])].sort(),
         assignedSubject: u.assignedSubject,
         assignedClasses: [...(u.assignedClasses || [])].sort(),
         classTeacherOf: u.classTeacherOf ?? null,
@@ -307,6 +381,13 @@ function getTeachersRosterDigest(accounts: StoredTeacherAccount[]): string {
  * teacher deletions where `cloud.updatedAt > localMaxUpdated` and the teacher list differs.
  */
 export function hasLocalUsersFile(): boolean {
+  try {
+    if (getSchoolDb().hasTeacherAccounts()) {
+      return true;
+    }
+  } catch {
+    // Fallback to legacy file check
+  }
   try {
     return fs.existsSync(getUsersFilePath());
   } catch {
@@ -382,6 +463,8 @@ export function upsertTeacherUser(
     name: string;
     username: string;
     password?: string;
+    teacherType?: TeacherType;
+    allowedCoScholasticKeys?: string[];
     assignedSubject: string;
     assignedClasses?: string[];
     classTeacherOf?: string | null;
@@ -391,7 +474,13 @@ export function upsertTeacherUser(
 ): { ok: true; teacher: TeacherProfile; teachers: TeacherProfile[] } | { ok: false; error: string } {
   const cleanUsername = (input.username || '').trim().toLowerCase();
   const cleanName = (input.name || '').trim();
-  const cleanSubject = (input.assignedSubject || '').trim();
+  const cleanType: TeacherType =
+    input.teacherType === 'co_scholastic' ? 'co_scholastic' : 'academic';
+  const cleanAllowedKeys = sanitizeAllowedCoScholasticKeys(input.allowedCoScholasticKeys);
+  const cleanSubject =
+    cleanType === 'co_scholastic'
+      ? (input.assignedSubject || '').trim() || CO_SCHOLASTIC_SPECIALIST_SUBJECT_LABEL
+      : (input.assignedSubject || '').trim();
 
   if (!cleanName) {
     return { ok: false, error: 'Please enter the teacher name.' };
@@ -405,7 +494,14 @@ export function upsertTeacherUser(
   if (cleanUsername === 'admin') {
     return { ok: false, error: 'Username "admin" is reserved for the administrator account.' };
   }
-  if (!cleanSubject) {
+  if (cleanType === 'co_scholastic') {
+    if (cleanAllowedKeys.length === 0) {
+      return {
+        ok: false,
+        error: 'Select at least one Page 3 Co-Scholastic item for a specialist teacher.',
+      };
+    }
+  } else if (!cleanSubject) {
     return { ok: false, error: 'Please select an assigned subject.' };
   }
 
@@ -427,6 +523,8 @@ export function upsertTeacherUser(
     id: existingIdx >= 0 ? accounts[existingIdx].id : input.id || `teacher-${cleanUsername}-${now}`,
     name: cleanName,
     username: cleanUsername,
+    teacherType: cleanType,
+    allowedCoScholasticKeys: cleanAllowedKeys,
     assignedSubject: cleanSubject,
     assignedClasses: input.assignedClasses,
     classTeacherOf: input.classTeacherOf,
@@ -589,16 +687,16 @@ export function authenticateUserCredentials(
     return { authenticated: false };
   }
 
-  const adminPassword = getConfiguredAdminPassword(env);
   const candidateKey = derivePasswordKey(password);
-  const isAdminPass = timingSafeEqual(candidateKey, getCachedStaticPasswordKey(adminPassword));
-
-  if ((rawUsername === 'admin' || rawUsername === '') && isAdminPass) {
-    return {
-      authenticated: true,
-      username: 'admin',
-      role: 'admin',
-    };
+  if (rawUsername === 'admin' || rawUsername === '') {
+    const adminPassword = getConfiguredAdminPassword(env);
+    if (timingSafeEqual(candidateKey, getCachedStaticPasswordKey(adminPassword))) {
+      return {
+        authenticated: true,
+        username: 'admin',
+        role: 'admin',
+      };
+    }
   }
 
   const teacherAccounts = loadStoredTeacherAccounts(env);
@@ -646,6 +744,83 @@ export function authenticateUserCredentials(
   return { authenticated: false };
 }
 
+export async function authenticateUserCredentialsAsync(
+  usernameInput: string | null | undefined,
+  passwordInput: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<AuthVerificationResult> {
+  const rawUsername = typeof usernameInput === 'string' ? usernameInput.trim().toLowerCase() : '';
+  const password = typeof passwordInput === 'string' ? passwordInput : '';
+
+  if (!password || password.length > 256) {
+    return { authenticated: false };
+  }
+
+  const candidateKey = await derivePasswordKeyAsync(password);
+
+  if (rawUsername === 'admin' || rawUsername === '') {
+    const adminPassword = getConfiguredAdminPassword(env);
+    const adminKey = await getCachedStaticPasswordKeyAsync(adminPassword);
+    if (timingSafeEqual(candidateKey, adminKey)) {
+      return {
+        authenticated: true,
+        username: 'admin',
+        role: 'admin',
+      };
+    }
+  }
+
+  const teacherAccounts = loadStoredTeacherAccounts(env);
+  const cleanLookupUsername = rawUsername.startsWith('@') ? rawUsername.slice(1) : rawUsername;
+  const matchedTeacher =
+    teacherAccounts.find((u) => u.username === rawUsername) ||
+    (cleanLookupUsername !== rawUsername
+      ? teacherAccounts.find((u) => u.username === cleanLookupUsername)
+      : undefined);
+
+  if (matchedTeacher) {
+    const trimmedPassword = password.trim();
+    let hashMatches = timingSafeCompareKeyToHex(candidateKey, matchedTeacher.passwordHashHex);
+    if (!hashMatches && trimmedPassword.length > 0 && trimmedPassword !== password) {
+      const trimmedKey = await derivePasswordKeyAsync(trimmedPassword);
+      hashMatches = timingSafeCompareKeyToHex(trimmedKey, matchedTeacher.passwordHashHex);
+    }
+    const configuredEnvPratham =
+      typeof env.TEACHER_PRATHAM_PASSWORD === 'string' && env.TEACHER_PRATHAM_PASSWORD.length > 0;
+    const prathamEnvOverride =
+      cleanLookupUsername === DEFAULT_TEACHER_USERNAME &&
+      configuredEnvPratham &&
+      timingSafeEqual(
+        candidateKey,
+        await getCachedStaticPasswordKeyAsync(env.TEACHER_PRATHAM_PASSWORD!)
+      );
+    if (hashMatches || prathamEnvOverride) {
+      return {
+        authenticated: true,
+        username: matchedTeacher.username,
+        role: 'teacher',
+        teacherProfile: stripPasswordHash(matchedTeacher),
+      };
+    }
+  } else if (
+    cleanLookupUsername === DEFAULT_TEACHER_USERNAME &&
+    !hasLocalUsersFile() &&
+    timingSafeEqual(
+      candidateKey,
+      await getCachedStaticPasswordKeyAsync(getConfiguredTeacherPassword(env))
+    )
+  ) {
+    return {
+      authenticated: true,
+      username: DEFAULT_TEACHER_USERNAME,
+      role: 'teacher',
+      teacherProfile: DEFAULT_TEACHER_PRATHAM_PROFILE,
+    };
+  }
+
+  return { authenticated: false };
+}
+
 function signPayload(encodedPayload: string, secret: string): string {
   return createHmac('sha256', secret).update(encodedPayload).digest('base64url');
 }
@@ -656,11 +831,15 @@ export function createSessionToken(
     role?: UserRole;
     nowMs?: number;
     ttlSeconds?: number;
+    rememberMe?: boolean;
     secret?: string;
   } = {}
 ): string {
   const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
-  const ttl = options.ttlSeconds ?? ADMIN_SESSION_TTL_SECONDS;
+  const rememberMe = Boolean(options.rememberMe);
+  const ttl =
+    options.ttlSeconds ??
+    (rememberMe ? REMEMBER_ME_SESSION_TTL_SECONDS : ADMIN_SESSION_TTL_SECONDS);
   const secret = options.secret ?? getAuthSessionSecret();
   const role: UserRole = options.role ?? 'admin';
   const sub = options.username ?? (role === 'admin' ? 'admin' : 'pratham');
@@ -671,6 +850,7 @@ export function createSessionToken(
     iat: nowSec,
     exp: nowSec + ttl,
     jti: randomBytes(12).toString('base64url'),
+    ...(rememberMe ? { rm: true } : {}),
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = signPayload(encodedPayload, secret);
@@ -729,6 +909,7 @@ export function verifySessionToken(
       iat: parsed.iat,
       exp: parsed.exp,
       jti: typeof parsed.jti === 'string' ? parsed.jti : '',
+      ...(parsed.rm === true ? { rm: true } : {}),
     };
   } catch {
     return null;

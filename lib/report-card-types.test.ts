@@ -627,7 +627,7 @@ test('excluded subject fails or AB do not mark student FAIL/ABSENT, and componen
 
 test('getStudentPtProfile supports custom class Roman numerals and edited particulars (house, height, weight, attendance, dob, parents)', async () => {
   const { SVA_SCHOOL_HOUSES, gradeToRoman } = await import('./report-card-types');
-  assert.deepEqual([...SVA_SCHOOL_HOUSES], ['Sinhagad', 'Raigad', 'Shivneri', 'Pratapgad']);
+  assert.deepEqual([...SVA_SCHOOL_HOUSES], ['Sinhagad', 'Shivneri', 'Torna', 'Raigad']);
   assert.equal(gradeToRoman('Class 10'), 'X');
   assert.equal(gradeToRoman('Class 6'), 'VI');
 
@@ -656,6 +656,52 @@ test('getStudentPtProfile supports custom class Roman numerals and edited partic
   assert.equal(customProfile.height, '158');
   assert.equal(customProfile.weight, '46');
   assert.equal(customProfile.attendance, '28/31');
+});
+
+test('breakdown helpers preserve decimal marks (.5, .25) without integer rounding', async () => {
+  const { generateDefaultBreakdown } = await import('./report-card-types');
+  const engComps = getDefaultSubjectComponents('English', 'SA-1');
+
+  // 1. Decimal total sync with existing 4-part internals preserves exact fractional writtenExam
+  const synced845 = syncBreakdownWithTotal(84.5, 'English', 'Diamond', engComps, {
+    penPaper: 4,
+    multipleAssessment: 5,
+    subjectEnrichment: 5,
+    portfolio: 5,
+    internalMarks: 19,
+    writtenExam: 60,
+  });
+  assert.ok(synced845);
+  assert.equal(synced845.internalMarks, 19);
+  assert.equal(synced845.writtenExam, 65.5);
+  assert.equal(computeSubjectTotalFromBreakdown('English', 'Diamond', synced845, engComps), 84.5);
+
+  // 2. Decimal default breakdown matches input decimal mark
+  const defBd = generateDefaultBreakdown(77.25, 'English', 'Diamond');
+  assert.equal(computeSubjectTotalFromBreakdown('English', 'Diamond', defBd, engComps), 77.25);
+
+  // 3. Class 9 Hindi and custom component sums keep decimal values
+  assert.equal(
+    computeSubjectTotalFromBreakdown('Hindi', 'Diamond', {
+      listening: 15.5,
+      speaking: 14,
+      project: 12.25,
+      saExam: 38.5,
+    }),
+    80.25
+  );
+  assert.equal(
+    computeSubjectTotalFromBreakdown(
+      'Maths',
+      'Sparkle',
+      { writtenExam: 64.5, internalMarks: 17.5 },
+      [
+        { key: 'writtenExam', label: 'SA', maxMarks: 80, isMainExam: true },
+        { key: 'internalMarks', label: 'Internal', maxMarks: 20, isMainExam: false },
+      ]
+    ),
+    82
+  );
 });
 
 

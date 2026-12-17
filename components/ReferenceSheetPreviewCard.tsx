@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
+import { useTableVirtualizer } from '@/lib/use-table-virtualizer';
 import {
+  ClassDefinition,
   ExamConfig,
   StudentReportRow,
   ComputedStudentResult,
@@ -32,6 +34,7 @@ interface ReferenceSheetPreviewCardProps {
   onSubjectScopeChange?: (val: string) => void;
   allowedSubjectNames?: string[];
   allowConsolidated?: boolean;
+  classes?: ClassDefinition[];
 }
 
 export default function ReferenceSheetPreviewCard({
@@ -44,16 +47,17 @@ export default function ReferenceSheetPreviewCard({
   onSubjectScopeChange,
   allowedSubjectNames,
   allowConsolidated = true,
+  classes,
 }: ReferenceSheetPreviewCardProps) {
   const effectiveConfig = useMemo(() => {
     if (classScope && classScope !== 'all') {
-      return getEffectiveExamConfigForClass(examConfig, classScope);
+      return getEffectiveExamConfigForClass(examConfig, classScope, classes);
     }
     if (students.some((s) => hasCsInPtExam(s.section, s.class))) {
-      return getEffectiveExamConfigForClass(examConfig, 'Diamond');
+      return getEffectiveExamConfigForClass(examConfig, 'Diamond', classes);
     }
     return examConfig;
-  }, [examConfig, classScope, students]);
+  }, [examConfig, classScope, students, classes]);
 
   const allReferenceSubjects = useMemo(() => {
     const ordered = orderSubjectsLikeReferenceSheet(effectiveConfig.subjects);
@@ -127,12 +131,43 @@ export default function ReferenceSheetPreviewCard({
     return orderSubjectsForConsolidated(effectiveConfig.subjects);
   }, [effectiveConfig.subjects]);
 
+  const [previewPageSize, setPreviewPageSize] = React.useState<number | 'all'>(50);
+  const [previewPage, setPreviewPage] = React.useState<number>(1);
+  const [prevScopeKey, setPrevScopeKey] = React.useState<string>('');
+  const scopeResetKey = `${classScope}::${examId}::${filteredStudents.length}`;
+  if (prevScopeKey !== scopeResetKey) {
+    setPrevScopeKey(scopeResetKey);
+    if (previewPage !== 1) setPreviewPage(1);
+  }
+
+  const totalPreviewPages = useMemo(() => {
+    if (previewPageSize === 'all') return 1;
+    return Math.ceil(filteredStudents.length / previewPageSize) || 1;
+  }, [filteredStudents.length, previewPageSize]);
+
+  const paginatedPreviewStudents = useMemo(() => {
+    if (previewPageSize === 'all') return filteredStudents;
+    const start = (previewPage - 1) * previewPageSize;
+    return filteredStudents.slice(start, start + previewPageSize);
+  }, [filteredStudents, previewPage, previewPageSize]);
+
+  const previewScrollRef = useRef<HTMLDivElement | null>(null);
+  const previewVirtualizer = useTableVirtualizer({
+    containerRef: previewScrollRef,
+    count: paginatedPreviewStudents.length,
+    rowHeight: 31,
+    overscan: 15,
+    threshold: 60,
+    headerHeight: 44,
+    resetKey: `${classScope}::${examId}::${activeTab}::${previewPage}::${previewPageSize}`,
+  });
+
   const studentResultsMap = useMemo(() => {
     const map = new Map<string, ComputedStudentResult>();
-    filteredStudents.forEach((student) => {
+    paginatedPreviewStudents.forEach((student) => {
       const studentCfg =
         !classScope || classScope === 'all'
-          ? getEffectiveExamConfigForClass(examConfig, student.section)
+          ? getEffectiveExamConfigForClass(examConfig, student.section, classes)
           : effectiveConfig;
       const res = computeStudentResult(
         student,
@@ -145,10 +180,11 @@ export default function ReferenceSheetPreviewCard({
     });
     return map;
   }, [
-    filteredStudents,
+    paginatedPreviewStudents,
     classScope,
     examConfig,
     effectiveConfig,
+    classes,
   ]);
 
   const consolidatedStructure = useMemo(() => {
@@ -193,7 +229,7 @@ export default function ReferenceSheetPreviewCard({
 
   if (!currentSubject) {
     return (
-      <div className="bg-white border border-slate-200/80 rounded-xl shadow-xs p-8 text-center text-xs text-slate-500">
+      <div className="bg-white border border-slate-200/85 rounded-2xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-8 text-center text-xs text-slate-500">
         No mapped subjects are available to preview for the selected class.
       </div>
     );
@@ -206,23 +242,23 @@ export default function ReferenceSheetPreviewCard({
   const resolvedClassGrade = classGrade || filteredStudents[0]?.class || '';
 
   return (
-    <div className="bg-white border border-slate-200/80 rounded-xl shadow-xs overflow-hidden">
-      {/* Top Bar with matching workbook tab buttons */}
-      <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-slate-800">
-            Excel Sheet Preview
+    <div className="bg-white border border-slate-200/85 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-hidden">
+      {/* Top Bar with studio segmented workbook tabs */}
+      <div className="px-4 py-3 bg-[#F8F9FB] border-b border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-semibold text-slate-900 shrink-0">
+            Excel Preview
           </span>
-          <span className="text-[11px] text-slate-400" aria-hidden="true">
+          <span className="text-[11px] text-slate-300 shrink-0" aria-hidden="true">
             ·
           </span>
-          <span className="text-[11px] font-medium text-slate-500">
+          <span className="text-[11px] font-medium text-slate-500 truncate">
             {formatReferenceClassHeader(classScope, '2026 -2027', examCode, resolvedClassGrade)}
           </span>
         </div>
 
         {/* Workbook Sheet Tabs */}
-        <div className="flex items-center flex-wrap gap-1.5">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100/85 p-1 rounded-xl border border-slate-200/70 max-w-full">
           {allowConsolidated && (
             <button
               type="button"
@@ -230,13 +266,13 @@ export default function ReferenceSheetPreviewCard({
                 setLocalTab('consolidated');
                 onSubjectScopeChange?.('consolidated');
               }}
-              className={`px-3 py-1 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'consolidated'
-                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                  : 'bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 border-slate-200'
+                  ? 'bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Consolidated Sheet
+              Consolidated
             </button>
           )}
 
@@ -252,10 +288,10 @@ export default function ReferenceSheetPreviewCard({
                   setLocalTab(sub.name);
                   onSubjectScopeChange?.(sub.name);
                 }}
-                className={`px-3 py-1 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                   isSubActive
-                    ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                    : 'bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 border-slate-200'
+                    ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {getReferenceSubjectTabName(sub.name)}
@@ -285,13 +321,13 @@ export default function ReferenceSheetPreviewCard({
           </div>
 
           {/* Scrollable Data Grid */}
-          <div className="overflow-x-auto bg-white">
+          <div ref={previewScrollRef} className="overflow-x-auto max-h-[68vh] overflow-y-auto bg-white">
             {isConsolidated ? (
               /* =========================================================
                  CONSOLIDATED SHEET PREVIEW
                  ========================================================= */
               <table className="w-full border-collapse text-slate-900 text-xs">
-                <thead>
+                <thead className="sticky top-0 z-20">
                   {!consolidatedStructure.hasAnyMulti ? (
                     /* Single Header Row for PT / Single-Mark Exams */
                     <tr className="bg-slate-100">
@@ -401,10 +437,18 @@ export default function ReferenceSheetPreviewCard({
                   )}
                 </thead>
                 <tbody>
-                  {filteredStudents.map((student, idx) => {
+                  {previewVirtualizer.topSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: previewVirtualizer.topSpacerHeight }}>
+                      <td colSpan={consolidatedStructure.totalCols} className="p-0 border-0" />
+                    </tr>
+                  )}
+                  {paginatedPreviewStudents
+                    .slice(previewVirtualizer.startIndex, previewVirtualizer.endIndex + 1)
+                    .map((student, sliceIdx) => {
+                    const idx = previewVirtualizer.startIndex + sliceIdx;
                     const rollNum = parseInt(String(student.rollNo), 10) || idx + 1;
                     const studentResult = studentResultsMap.get(student.id);
-                    const isLastRow = idx === filteredStudents.length - 1;
+                    const isLastRow = idx === paginatedPreviewStudents.length - 1;
                     const rowBorderB = isLastRow ? '' : 'border-b border-slate-900';
                     let grandTotal = 0;
 
@@ -506,6 +550,11 @@ export default function ReferenceSheetPreviewCard({
                       </tr>
                     );
                   })}
+                  {previewVirtualizer.bottomSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: previewVirtualizer.bottomSpacerHeight }}>
+                      <td colSpan={consolidatedStructure.totalCols} className="p-0 border-0" />
+                    </tr>
+                  )}
                 </tbody>
               </table>
             ) : (
@@ -513,7 +562,7 @@ export default function ReferenceSheetPreviewCard({
                  SINGLE SUBJECT SHEET PREVIEW (Reference Sheet Format)
                  ========================================================= */
               <table className="w-full border-collapse text-slate-900 text-xs">
-                <thead>
+                <thead className="sticky top-0 z-20">
                   {/* Column Headers (Row 4) */}
                   <tr className="bg-slate-50">
                     <th className="border-b border-r border-slate-900 px-2.5 py-2 text-center font-bold uppercase w-20 text-slate-900 bg-slate-50">
@@ -543,9 +592,17 @@ export default function ReferenceSheetPreviewCard({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredStudents.map((student, idx) => {
+                  {previewVirtualizer.topSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: previewVirtualizer.topSpacerHeight }}>
+                      <td colSpan={2 + components.length + (includeTotalColumn ? 1 : 0)} className="p-0 border-0" />
+                    </tr>
+                  )}
+                  {paginatedPreviewStudents
+                    .slice(previewVirtualizer.startIndex, previewVirtualizer.endIndex + 1)
+                    .map((student, sliceIdx) => {
+                    const idx = previewVirtualizer.startIndex + sliceIdx;
                     const rollNum = parseInt(String(student.rollNo), 10) || idx + 1;
-                    const isLastRow = idx === filteredStudents.length - 1;
+                    const isLastRow = idx === paginatedPreviewStudents.length - 1;
                     const rowBorderB = isLastRow ? '' : 'border-b border-slate-900';
 
                     const compVals = components.map((comp) =>
@@ -606,6 +663,11 @@ export default function ReferenceSheetPreviewCard({
                       </tr>
                     );
                   })}
+                  {previewVirtualizer.bottomSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: previewVirtualizer.bottomSpacerHeight }}>
+                      <td colSpan={2 + components.length + (includeTotalColumn ? 1 : 0)} className="p-0 border-0" />
+                    </tr>
+                  )}
                 </tbody>
               </table>
             )}
@@ -615,13 +677,60 @@ export default function ReferenceSheetPreviewCard({
 
       {/* Bottom Footer Bar */}
       <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-        <span className="font-medium text-slate-700">
-          Showing all {filteredStudents.length} students
-        </span>
+        <div className="flex items-center flex-wrap gap-2">
+          <span className="font-medium text-slate-700">
+            {filteredStudents.length} {filteredStudents.length === 1 ? 'student' : 'students'}
+          </span>
+          {(filteredStudents.length > 50 || previewPageSize !== 50) && (
+            <div className="flex items-center gap-1.5 ml-2 pl-2 border-l border-slate-200">
+              <span className="text-[11px] text-slate-400">Rows:</span>
+              {([50, 100, 'all'] as const).map((sz) => (
+                <button
+                  key={String(sz)}
+                  type="button"
+                  onClick={() => {
+                    setPreviewPageSize(sz);
+                    setPreviewPage(1);
+                  }}
+                  className={`px-1.5 py-0.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                    previewPageSize === sz
+                      ? 'bg-slate-900 text-white border-slate-900 font-semibold'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {sz === 'all' ? 'All' : sz}
+                </button>
+              ))}
+              {previewPageSize !== 'all' && totalPreviewPages > 1 && (
+                <div className="flex items-center gap-1 ml-1">
+                  <button
+                    type="button"
+                    disabled={previewPage <= 1}
+                    onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                    className="px-2 py-0.5 text-[11px] bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <span className="text-[11px] font-mono text-slate-600 px-1">
+                    {previewPage}/{totalPreviewPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={previewPage >= totalPreviewPages}
+                    onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
+                    className="px-2 py-0.5 text-[11px] bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
         <span className="text-[11px] text-slate-400">
           {isConsolidated
-            ? `End of Consolidated Marksheet (${consolidatedSubjects.length} Subjects + Overall Performance)`
-            : `End of ${currentSubject.name} Marksheet`}
+            ? `${consolidatedSubjects.length} subjects · Overall totals & grades`
+            : `${currentSubject.name} · Max ${currentSubject.maxMarks} marks`}
         </span>
       </div>
     </div>

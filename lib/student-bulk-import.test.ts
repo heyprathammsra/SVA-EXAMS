@@ -67,7 +67,7 @@ test('parses reordered CSV/TSV columns when a header row is present', () => {
   const input = [
     "Student Name,Roll No,House,Father's Name,Height (cm)",
     'Kabir Joshi,12,shivneri,Manoj Joshi,142',
-    'Meera Nair,13,Pratapgad,Suresh Nair,139',
+    'Meera Nair,13,Torna,Suresh Nair,139',
   ].join('\n');
 
   const res = parseBulkStudentText({ rawText: input });

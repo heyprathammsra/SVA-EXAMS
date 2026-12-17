@@ -104,7 +104,6 @@ export default function TotalCalculationFormulaCard({
   onUpdateExamConfig,
   showToast,
 }: TotalCalculationFormulaCardProps) {
-  const [localScope, setLocalScope] = useState<string>('ALL');
   const [showCustomInput, setShowCustomInput] = useState<boolean>(false);
 
   const specificClassOptions = useMemo(
@@ -113,16 +112,11 @@ export default function TotalCalculationFormulaCard({
   );
 
   const activeClassScope =
-    selectedClass && selectedClass !== 'all' ? selectedClass : localScope;
-
-  const handleScopeChange = (newScope: string) => {
-    setLocalScope(newScope);
-    onSelectClassScope?.(newScope);
-  };
+    selectedClass && selectedClass !== 'all' ? selectedClass : 'ALL';
 
   const currentConfig: ExamConfig = useMemo(
-    () => getEffectiveExamConfigForClass(baseExamConfig, activeClassScope),
-    [baseExamConfig, activeClassScope]
+    () => getEffectiveExamConfigForClass(baseExamConfig, activeClassScope, classes),
+    [baseExamConfig, activeClassScope, classes]
   );
 
   const currentTotalFormula: TotalFormulaType = currentConfig.totalFormula || 'SUM';
@@ -159,7 +153,7 @@ export default function TotalCalculationFormulaCard({
     if (sampleStudent) {
       const effectiveSubjects =
         activeClassScope === 'ALL'
-          ? getEffectiveExamConfigForClass(baseExamConfig, sampleStudent.section).subjects
+          ? getEffectiveExamConfigForClass(baseExamConfig, sampleStudent.section, classes).subjects
           : currentConfig.subjects;
       const res = computeStudentResult(
         sampleStudent,
@@ -185,6 +179,7 @@ export default function TotalCalculationFormulaCard({
     currentConfig.resultCriteria,
     activeClassScope,
     baseExamConfig,
+    classes,
   ]);
 
   const updateFormulaConfig = (
@@ -307,22 +302,14 @@ export default function TotalCalculationFormulaCard({
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
         <div>
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="flex flex-wrap items-baseline gap-1.5 sm:gap-2 min-w-0">
             <h2 className="text-sm font-semibold text-slate-900">
               Total Calculation
             </h2>
-            <select
-              value={activeClassScope}
-              onChange={(e) => handleScopeChange(e.target.value)}
-              aria-label="Apply Total Calculation Rule To"
-              className="text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 border border-slate-200/80 rounded-md px-2 py-0.5 focus:outline-none focus:border-blue-600 cursor-pointer max-w-[190px] sm:max-w-[260px] truncate"
-            >
-              {specificClassOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            <span className="text-xs text-slate-300" aria-hidden="true">·</span>
+            <span className="text-xs font-medium text-slate-500">
+              {getClassDisplayLabel(activeClassScope, specificClassOptions)}
+            </span>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
             Choose how total marks and percentage are calculated
@@ -331,7 +318,7 @@ export default function TotalCalculationFormulaCard({
 
         {previewEvaluation && (
           <div className="text-xs text-slate-500 font-mono flex items-center gap-1.5 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-200/70 self-start sm:self-auto">
-            <span className="text-slate-400 font-sans text-[11px]">Sample Total:</span>
+            <span className="text-slate-400 font-sans text-[11px]">Preview:</span>
             <strong className="text-slate-900 font-bold">{previewEvaluation.obtained}</strong>
             <span className="text-slate-400">/</span>
             <span className="text-slate-600">{previewEvaluation.max}</span>

@@ -1,11 +1,16 @@
 import { NextRequest } from 'next/server';
+import { getTeacherProfileByUsername } from '@/lib/auth';
 import { getRequestAuthSession } from '@/lib/auth-server';
+import { MarkDeltaItem } from '@/lib/marks-delta-shared';
 import { ErpServerEvent, subscribeErpEvents } from '@/lib/server-erp-store';
+import { isCoScholasticSpecialist } from '@/lib/teacher-permissions';
 
 export const dynamic = 'force-dynamic';
 
+type StudentPatchDelta = Extract<MarkDeltaItem, { kind: 'student_patch' }>;
+
 export async function GET(req: NextRequest) {
-  const session = getRequestAuthSession(req);
+  const session = getRequestAuthSession(req, { allowQueryToken: true });
   if (!session) {
     return new Response(JSON.stringify({ error: 'Authentication required' }), {
       status: 401,
@@ -27,9 +32,40 @@ export async function GET(req: NextRequest) {
 
       sendEvent({ type: 'connected', ts: Date.now() });
 
-      unsubscribe = subscribeErpEvents((event) => {
-        sendEvent(event);
-      });
+      unsubscribe = subscribeErpEvents(
+        (event) => {
+          if (session.role === 'teacher' && event.type === 'erp_update' && event.deltas) {
+            const profile = getTeacherProfileByUsername(session.sub);
+            if (isCoScholasticSpecialist(profile)) {
+              const safeDeltas = event.deltas.filter(
+                (d): d is StudentPatchDelta =>
+                  d.kind === 'student_patch' &&
+                  Boolean(d.patch) &&
+                  typeof d.patch.coScholastic === 'object' &&
+                  d.patch.coScholastic !== null
+              );
+              const { deltas: _omittedDeltas, ...restEvent } = event;
+              void _omittedDeltas;
+              sendEvent(
+                safeDeltas.length > 0
+                  ? {
+                      ...restEvent,
+                      deltas: safeDeltas.map((d) => ({
+                        kind: 'student_patch' as const,
+                        studentId: d.studentId,
+                        ...(d.examId ? { examId: d.examId } : {}),
+                        patch: { coScholastic: d.patch.coScholastic },
+                      })),
+                    }
+                  : restEvent
+              );
+              return;
+            }
+          }
+          sendEvent(event);
+        },
+        { username: session.sub, role: session.role }
+      );
 
       keepaliveTimer = setInterval(() => {
         try {

@@ -25,6 +25,189 @@ export interface SubjectBreakdown {
   [key: string]: number | 'AB' | null | undefined;
 }
 
+export interface StudentCoScholasticGrades {
+  workEd?: string;
+  artEd?: string;
+  healthPe?: string;
+  discipline?: string;
+  // Official SA Report Book (Page 3) Co-Scholastic Descriptive Indicators
+  thinkingSkills?: string;
+  socialSkills?: string;
+  emotionalSkills?: string;
+  attitudeTeachers?: string;
+  attitudeSchoolMates?: string;
+  attitudeSchoolProgrammes?: string;
+  attitudeEnvironment?: string;
+  valueSystem?: string;
+  workEdIndicator?: string;
+  artEdIndicator?: string;
+  literaryCreativeSkills?: string;
+  scientificSkills?: string;
+  aestheticPerformingArts?: string;
+  sports?: string;
+  yoga?: string;
+}
+
+export const SA_CO_SCHOLASTIC_INDICATOR_KEYS = [
+  'thinkingSkills',
+  'socialSkills',
+  'emotionalSkills',
+  'attitudeTeachers',
+  'attitudeSchoolMates',
+  'attitudeSchoolProgrammes',
+  'attitudeEnvironment',
+  'valueSystem',
+  'workEdIndicator',
+  'artEdIndicator',
+  'literaryCreativeSkills',
+  'scientificSkills',
+  'aestheticPerformingArts',
+  'sports',
+  'yoga',
+] as const;
+
+export type SaCoScholasticIndicatorKey = (typeof SA_CO_SCHOLASTIC_INDICATOR_KEYS)[number];
+
+export const DEFAULT_SA_CO_SCHOLASTIC_INDICATORS: Record<SaCoScholasticIndicatorKey, string> = {
+  thinkingSkills: 'Demonstrates strong logical reasoning and solves problems independently.',
+  socialSkills:
+    'Demonstrates excellent cooperation and maintains positive relationships with peers.',
+  emotionalSkills:
+    'Demonstrates emotional maturity and responds calmly to challenging situations.',
+  attitudeTeachers:
+    'Shows respect towards teachers and responds positively to their guidance.',
+  attitudeSchoolMates:
+    'Treats classmates with respect and maintains positive relationships.',
+  attitudeSchoolProgrammes:
+    'Is gradually building confidence and involvement in school programmes.',
+  attitudeEnvironment:
+    'Demonstrates strong care for nature and environmental protection.',
+  valueSystem:
+    'Demonstrates honesty, responsibility, kindness, and respect consistently.',
+  workEdIndicator: 'Helpful and participates well during class and school activities.',
+  artEdIndicator:
+    'Demonstrate exceptional Creativity and artistic skills. Produce neat, detailed and visually appealing artwork.',
+  literaryCreativeSkills:
+    'Is making steady progress in literary understanding and creative expression.',
+  scientificSkills:
+    'Is developing observation skills and logical scientific thinking.',
+  aestheticPerformingArts: 'Keep Practicing',
+  sports: 'Shows enthusiasm and active participation in sports.',
+  yoga: 'Practices yoga with good focus and balance.',
+};
+
+export interface SaCoScholasticIndicatorItem {
+  key: SaCoScholasticIndicatorKey;
+  sno?: string;
+  label: string;
+}
+
+export const SA_LIFE_SKILLS_ITEMS: readonly SaCoScholasticIndicatorItem[] = [
+  { key: 'thinkingSkills', label: 'Thinking Skills' },
+  { key: 'socialSkills', label: 'Social Skills' },
+  { key: 'emotionalSkills', label: 'Emotional Skills' },
+];
+
+export const SA_ATTITUDES_VALUES_ITEMS: readonly SaCoScholasticIndicatorItem[] = [
+  { key: 'attitudeTeachers', sno: '1.1', label: 'Teachers' },
+  { key: 'attitudeSchoolMates', sno: '1.2', label: 'School Mates' },
+  { key: 'attitudeSchoolProgrammes', sno: '1.3', label: 'School Programmes' },
+  { key: 'attitudeEnvironment', sno: '1.4', label: 'Environment' },
+  { key: 'valueSystem', sno: '2.1', label: 'Value System' },
+  { key: 'workEdIndicator', sno: '2.2', label: 'Work Education' },
+  { key: 'artEdIndicator', sno: '2.3', label: 'Art Education' },
+];
+
+export const SA_PART3_ACTIVITIES_ITEMS: readonly SaCoScholasticIndicatorItem[] = [
+  { key: 'literaryCreativeSkills', label: 'Literary & Creative Skills' },
+  { key: 'scientificSkills', label: 'Scientific Skills' },
+  { key: 'aestheticPerformingArts', label: 'Aesthetic & Performing Arts' },
+];
+
+export const SA_HEALTH_PE_ITEMS: readonly SaCoScholasticIndicatorItem[] = [
+  { key: 'sports', label: 'Sports' },
+  { key: 'yoga', label: 'Yoga' },
+];
+
+export function getStudentSaCoScholasticIndicators(
+  student: StudentReportRow
+): Record<SaCoScholasticIndicatorKey, string> {
+  const cs = student.coScholastic || {};
+  const result = {} as Record<SaCoScholasticIndicatorKey, string>;
+  for (const key of SA_CO_SCHOLASTIC_INDICATOR_KEYS) {
+    const customVal = typeof cs[key] === 'string' ? cs[key]!.trim() : '';
+    result[key] = customVal;
+  }
+  return result;
+}
+
+export function getSaExamHeading(examIdOrName?: string): string {
+  const norm = (examIdOrName || 'SA-1').trim().toUpperCase();
+  const match =
+    norm.match(/SA[\s-]*(\d+)/i) || norm.match(/SUMMATIVE\s+ASSESSMENT[\s-]*(\d+)/i);
+  if (match) {
+    return `SUMMATIVE ASSESSMENT - ${match[1]}`;
+  }
+  return norm || 'SUMMATIVE ASSESSMENT - 1';
+}
+
+export function getSaShortCode(examIdOrName?: string): string {
+  const norm = (examIdOrName || 'SA-1').trim().toUpperCase();
+  const match =
+    norm.match(/SA[\s-]*(\d+)/i) || norm.match(/SUMMATIVE\s+ASSESSMENT[\s-]*(\d+)/i);
+  if (match) {
+    return `SA ${match[1]}`;
+  }
+  return 'SA 1';
+}
+
+export function getSaMarksSubjectLabel(subjectName: string): string {
+  const lower = (subjectName || '').trim().toLowerCase();
+  if (lower === 'maths' || lower === 'mathematics') return 'Mathematics';
+  if (lower === 'social science' || lower === 'social' || lower === 'sst') return 'Social';
+  if (lower === 'computer science' || lower === 'cs') return 'Computer Science';
+  if (lower === 'english') return 'English';
+  if (lower === 'marathi') return 'Marathi';
+  if (lower === 'science') return 'Science';
+  if (lower === 'hindi') return 'Hindi';
+  return subjectName;
+}
+
+export function getSaSubjectOrderKey(subjectName: string): number {
+  const lower = (subjectName || '').trim().toLowerCase();
+  if (lower === 'english') return 1;
+  if (lower === 'marathi') return 2;
+  if (lower === 'maths' || lower === 'mathematics') return 3;
+  if (lower === 'science') return 4;
+  if (lower === 'social science' || lower === 'social' || lower === 'sst') return 5;
+  if (lower === 'hindi') return 90;
+  if (lower === 'computer science' || lower === 'cs') return 95;
+  return 50;
+}
+
+export function getSaRemarksSubjectOrderKey(subjectName: string): number {
+  const lower = (subjectName || '').trim().toLowerCase();
+  if (lower === 'english') return 1;
+  if (lower === 'hindi') return 2;
+  if (lower === 'marathi') return 3;
+  if (lower === 'maths' || lower === 'mathematics') return 4;
+  if (lower === 'science') return 5;
+  if (lower === 'social science' || lower === 'social' || lower === 'sst') return 6;
+  if (lower === 'computer science' || lower === 'cs') return 95;
+  return 50;
+}
+
+export function getSaRomanGrade(student: StudentReportRow): string {
+  const fromClass = gradeToRoman(student.class);
+  if (fromClass) return fromClass;
+  const sec = (student.section || '').trim().toLowerCase();
+  if (sec === 'sparkle' || sec === 'twinkle') return 'VI';
+  if (sec === 'topaz' || sec === 'jade') return 'VII';
+  if (sec === 'garnet' || sec === 'emerald') return 'VIII';
+  if (sec === 'ruby' || sec === 'diamond') return 'IX';
+  return (student.class || 'IX').replace(/^class\s*/i, '').trim() || 'IX';
+}
+
 export interface StudentReportRow {
   id: string;
   rollNo: string;
@@ -39,6 +222,8 @@ export interface StudentReportRow {
   height?: string | number;
   weight?: string | number;
   attendance?: string;
+  photoUrl?: string;
+  coScholastic?: StudentCoScholasticGrades;
   // Subject marks: subjectName -> mark (number | 'AB') (Total 100 or 80 or 25)
   marks: Record<string, number | 'AB' | null>;
   // Granular internal marks: subjectName -> breakdown
@@ -161,9 +346,9 @@ const DEFAULT_MOTHER_NAMES = [
 
 export const SVA_SCHOOL_HOUSES = [
   'Sinhagad',
-  'Raigad',
   'Shivneri',
-  'Pratapgad',
+  'Torna',
+  'Raigad',
 ] as const;
 
 export type SvaSchoolHouse = typeof SVA_SCHOOL_HOUSES[number];
@@ -308,8 +493,13 @@ export function getStudentPtProfile(student: StudentReportRow): {
     motherNameDisplay = picked.charAt(0).toUpperCase() + picked.slice(1);
   }
 
+  const rawHouseTrimmed = (student.house || '').trim();
+  const normalizedRawHouse =
+    rawHouseTrimmed.toLowerCase() === 'pratapgad' || rawHouseTrimmed.toLowerCase() === 'agni'
+      ? 'Torna'
+      : rawHouseTrimmed;
   const house =
-    (student.house || '').trim() ||
+    normalizedRawHouse ||
     (isAayushSample
       ? 'Sinhagad'
       : SVA_SCHOOL_HOUSES[(!isNaN(numericRoll) ? Math.max(0, numericRoll - 1) : 0) % SVA_SCHOOL_HOUSES.length]);
@@ -453,8 +643,17 @@ export function getEffectiveExamConfigForClass(
   }
   const overrides = examConfig.classOverrides;
   const gradeKey = getClassGradeFromSection(classOrSection, classRegistry);
-  const sectionOverride = overrides?.[classOrSection];
-  const gradeOverride = gradeKey !== classOrSection ? overrides?.[gradeKey] : undefined;
+  const findOverride = (key: string) => {
+    if (!overrides || !key) return undefined;
+    if (key in overrides) return overrides[key];
+    const lower = key.trim().toLowerCase();
+    const matchedKey = Object.keys(overrides).find((k) => k.trim().toLowerCase() === lower);
+    return matchedKey ? overrides[matchedKey] : undefined;
+  };
+  const sectionOverride = findOverride(classOrSection);
+  const gradeOverride = gradeKey.toLowerCase() !== classOrSection.trim().toLowerCase()
+    ? findOverride(gradeKey)
+    : undefined;
 
   let resolvedSubjects =
     sectionOverride?.subjects ??
@@ -462,7 +661,7 @@ export function getEffectiveExamConfigForClass(
     examConfig.subjects;
 
   if (isPtExam(examConfig.code || examConfig.id) && !sectionOverride?.subjects && !gradeOverride?.subjects) {
-    if (hasCsInPtExam(classOrSection)) {
+    if (hasCsInPtExam(classOrSection, gradeKey)) {
       const hasCs = resolvedSubjects.some((s) => {
         const lower = s.name.trim().toLowerCase();
         return lower === 'computer science' || lower === 'cs';
@@ -518,6 +717,8 @@ export interface ExamInfo {
   affiliationNo: string;
   udiseNo?: string;
   schoolEmail?: string;
+  schoolMobile?: string;
+  supportEmail?: string;
   examName: string;
   examCode?: string;
   academicSession: string;
@@ -1499,7 +1700,7 @@ export function computeSubjectTotalFromBreakdown(
       }
     }
     if (hasAnyNumber) {
-      return Math.min(totalMax || 100, Math.round(sum));
+      return Math.min(totalMax || 100, Math.round(sum * 100) / 100);
     }
     if (hasAnyAB) {
       return 'AB';
@@ -1536,7 +1737,7 @@ export function computeSubjectTotalFromBreakdown(
     const valPrj = typeof prj === 'number' ? prj : 0;
     const valSa = typeof sa === 'number' ? sa : 0;
 
-    return Math.min(100, Math.round(valList + valSpk + valPrj + valSa));
+    return Math.min(100, Math.round((valList + valSpk + valPrj + valSa) * 100) / 100);
   } else {
     // Standard CBSE 80 + 20 pattern: Internal (20) + Written Exam (80) = 100
     const we = breakdown.writtenExam;
@@ -1556,7 +1757,7 @@ export function computeSubjectTotalFromBreakdown(
       }
       const valIm = typeof im === 'number' ? im : 0;
       const valWe = typeof we === 'number' ? we : 0;
-      return Math.min(100, Math.round(valIm + valWe));
+      return Math.min(100, Math.round((valIm + valWe) * 100) / 100);
     }
 
     const pp = breakdown.penPaper;
@@ -1586,7 +1787,7 @@ export function computeSubjectTotalFromBreakdown(
     const valPf = typeof pf === 'number' ? pf : 0;
     const valWe = typeof we === 'number' ? we : 0;
 
-    return Math.min(100, Math.round(valPp + valMa + valSe + valPf + valWe));
+    return Math.min(100, Math.round((valPp + valMa + valSe + valPf + valWe) * 100) / 100);
   }
 }
 
@@ -1616,9 +1817,8 @@ export function generateDefaultBreakdown(
     };
   }
 
-  const score = totalScore;
+  const score = Math.round(totalScore * 100) / 100;
   const pct = Math.min(1, Math.max(0, score / 100));
-  const isClass9 = isClass9Section(sectionOrClass);
   const isHindi = subjectName.toLowerCase() === 'hindi';
 
   const pp = Math.min(5, Math.max(0, Math.round(pct * 5)));
@@ -1626,14 +1826,14 @@ export function generateDefaultBreakdown(
   const se = Math.min(5, Math.max(0, Math.round(pct * 5)));
   const pf = Math.min(5, Math.max(0, Math.round(pct * 5)));
   const intMarks = Math.min(20, Math.max(0, pp + ma + se + pf));
-  const we = Math.min(80, Math.max(0, Math.round(score - intMarks)));
+  const we = Math.min(80, Math.max(0, Math.round((score - intMarks) * 100) / 100));
 
   if (isHindi) {
     // Populate both Class 9 Hindi pattern (20+20+15+45) and standard pattern so any component config works seamlessly
     const list = Math.min(20, Math.max(0, Math.round(pct * 20)));
     const spk = Math.min(20, Math.max(0, Math.round(pct * 20)));
     const prj = Math.min(15, Math.max(0, Math.round(pct * 15)));
-    const sa = Math.min(45, Math.max(0, Math.round(score - (list + spk + prj))));
+    const sa = Math.min(45, Math.max(0, Math.round((score - (list + spk + prj)) * 100) / 100));
 
     return {
       listening: list,
@@ -1694,7 +1894,7 @@ export function syncBreakdownWithTotal(
 
   if (customComponents && customComponents.length > 0) {
     const totalMax = customComponents.reduce((acc, c) => acc + (c.maxMarks || 0), 0) || 100;
-    const clampedScore = Math.min(totalMax, Math.max(0, Math.round(totalScore)));
+    const clampedScore = Math.min(totalMax, Math.max(0, Math.round(totalScore * 100) / 100));
     const mainComp = customComponents.find((c) => c.isMainExam) || customComponents[customComponents.length - 1];
     const intComps = customComponents.filter((c) => c.key !== mainComp.key);
 
@@ -1704,7 +1904,7 @@ export function syncBreakdownWithTotal(
     for (const ic of intComps) {
       const val = existingBreakdown?.[ic.key];
       if (typeof val === 'number' && val >= 0 && val <= ic.maxMarks) {
-        existingIntSum += val;
+        existingIntSum = Math.round((existingIntSum + val) * 100) / 100;
       } else {
         hasAllExistingInt = false;
         break;
@@ -1714,13 +1914,13 @@ export function syncBreakdownWithTotal(
     if (
       hasAllExistingInt &&
       existingIntSum <= clampedScore &&
-      clampedScore - existingIntSum <= (mainComp?.maxMarks ?? 80)
+      Math.round((clampedScore - existingIntSum) * 100) / 100 <= (mainComp?.maxMarks ?? 80)
     ) {
       intComps.forEach((ic) => {
         baseBd[ic.key] = existingBreakdown![ic.key] as number;
       });
       if (mainComp) {
-        baseBd[mainComp.key] = clampedScore - existingIntSum;
+        baseBd[mainComp.key] = Math.round((clampedScore - existingIntSum) * 100) / 100;
       }
     } else {
       // Distribute proportionally across components so they sum to clampedScore
@@ -1731,22 +1931,25 @@ export function syncBreakdownWithTotal(
           Math.max(0, Math.round((clampedScore / totalMax) * ic.maxMarks))
         );
         baseBd[ic.key] = share;
-        allocated += share;
+        allocated = Math.round((allocated + share) * 100) / 100;
       });
       if (mainComp) {
-        const remaining = Math.min(mainComp.maxMarks, Math.max(0, clampedScore - allocated));
+        const remaining = Math.min(
+          mainComp.maxMarks,
+          Math.max(0, Math.round((clampedScore - allocated) * 100) / 100)
+        );
         baseBd[mainComp.key] = remaining;
-        allocated += remaining;
+        allocated = Math.round((allocated + remaining) * 100) / 100;
       }
       // If clamping mainComp left a remainder, top up internal components up to their maxMarks
-      let diff = clampedScore - allocated;
+      let diff = Math.round((clampedScore - allocated) * 100) / 100;
       if (diff > 0) {
         for (const ic of intComps) {
           const cur = typeof baseBd[ic.key] === 'number' ? (baseBd[ic.key] as number) : 0;
-          const room = Math.max(0, ic.maxMarks - cur);
+          const room = Math.max(0, Math.round((ic.maxMarks - cur) * 100) / 100);
           const add = Math.min(diff, room);
-          baseBd[ic.key] = cur + add;
-          diff -= add;
+          baseBd[ic.key] = Math.round((cur + add) * 100) / 100;
+          diff = Math.round((diff - add) * 100) / 100;
           if (diff <= 0) break;
         }
       }
@@ -1754,10 +1957,11 @@ export function syncBreakdownWithTotal(
 
     // Ensure aggregate internalMarks stays synchronized with actual internal sub-components
     if (!intComps.some((ic) => ic.key === 'internalMarks') && intComps.length > 0) {
-      baseBd.internalMarks = intComps.reduce(
+      const intSum = intComps.reduce(
         (sum, ic) => sum + (typeof baseBd[ic.key] === 'number' ? (baseBd[ic.key] as number) : 0),
         0
       );
+      baseBd.internalMarks = Math.round(intSum * 100) / 100;
     }
   }
 

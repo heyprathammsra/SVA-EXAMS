@@ -15,6 +15,11 @@ import {
   syncBreakdownWithTotal,
 } from './report-card-types';
 import { getDefaultSubjectRemark } from './remarks-utils';
+import {
+  ExamTemplateAssignmentMap,
+  ReportCardTemplateConfig,
+  sanitizeReportCardTemplate,
+} from './report-card-template';
 
 export const SVA_STORAGE_KEYS = {
   INIT_FLAG: 'sva_initialized_v1',
@@ -22,9 +27,14 @@ export const SVA_STORAGE_KEYS = {
   STUDENTS: 'sva_students_roster_v1',
   EXAM_MARKS_STORE: 'sva_exam_marks_store_v1',
   EXAM_BREAKDOWNS_STORE: 'sva_exam_breakdowns_store_v1',
+  EXAM_REMARKS_STORE: 'sva_exam_remarks_store_v1',
   EXAM_CONFIGS: 'sva_exam_configs_v1',
   SELECTED_EXAM: 'sva_selected_exam_v1',
+  LIVE_EXAM: 'sva_live_exam_v1',
+  LIVE_CO_SCHOLASTIC_EXAMS: 'sva_live_coscholastic_exams_v1',
   SELECTED_CLASS: 'sva_selected_class_v1',
+  REPORT_CARD_TEMPLATES: 'sva_report_card_templates_v1',
+  EXAM_TEMPLATE_ASSIGNMENTS: 'sva_exam_template_assignments_v1',
   UPDATED_AT: 'sva_state_updated_at_v1',
 } as const;
 
@@ -38,17 +48,54 @@ export type ExamBreakdownsStore = Record<
   Record<string, Record<string, SubjectBreakdown>>
 >;
 
+export interface StudentExamRemarks {
+  customRemarks?: string;
+  subjectRemarks?: Record<string, string>;
+}
+
+export type ExamRemarksStore = Record<
+  string,
+  Record<string, StudentExamRemarks>
+>;
+
+import { resolveLiveCoScholasticExamIds } from './teacher-permissions';
+
+export { resolveLiveCoScholasticExamIds };
+
 export interface PersistedErpState {
   version: 1;
   initialized: boolean;
   updatedAt: number;
+  academicSession?: string;
   selectedClass: string;
   selectedExam: string;
+  liveExamId?: string;
+  liveCoScholasticExamIds?: string[];
   classes: ClassDefinition[];
   examConfigs: Record<string, ExamConfig>;
   students: StudentReportRow[];
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore?: ExamRemarksStore;
+  reportCardTemplates?: ReportCardTemplateConfig[];
+  examTemplateAssignments?: ExamTemplateAssignmentMap;
+}
+
+export function resolveLiveExamId(params: {
+  liveExamId?: string | null;
+  selectedExam?: string | null;
+  examConfigs?: Record<string, ExamConfig>;
+}): string {
+  const examIds = Object.keys(params.examConfigs || {});
+  const cleanLive = typeof params.liveExamId === 'string' ? params.liveExamId.trim() : '';
+  if (cleanLive && (examIds.length === 0 || examIds.includes(cleanLive))) {
+    return cleanLive;
+  }
+  const cleanSelected = typeof params.selectedExam === 'string' ? params.selectedExam.trim() : '';
+  if (cleanSelected && (examIds.length === 0 || examIds.includes(cleanSelected))) {
+    return cleanSelected;
+  }
+  return examIds[0] || 'SA-1';
 }
 
 export function getDefaultClasses(): ClassDefinition[] {
@@ -272,17 +319,30 @@ export function createDefaultErpState(
     }
   });
 
+  const examRemarksStore: ExamRemarksStore = {};
+  examIds.forEach((ex) => {
+    examRemarksStore[ex] = {};
+    students.forEach((st) => {
+      examRemarksStore[ex][st.id] = {
+        customRemarks: st.customRemarks || '',
+        subjectRemarks: st.subjectRemarks ? { ...st.subjectRemarks } : {},
+      };
+    });
+  });
+
   return {
     version: 1,
     initialized: false,
     updatedAt: 0,
     selectedClass: 'Diamond',
     selectedExam: 'SA-1',
+    liveExamId: 'SA-1',
     classes: getDefaultClasses(),
     examConfigs,
     students,
     examMarksStore,
     examBreakdownsStore,
+    examRemarksStore,
   };
 }
 
@@ -297,8 +357,13 @@ export function parseStoredErpState(
   const rawStudents = rawStorage[SVA_STORAGE_KEYS.STUDENTS];
   const rawMarksStore = rawStorage[SVA_STORAGE_KEYS.EXAM_MARKS_STORE];
   const rawBreakdownsStore = rawStorage[SVA_STORAGE_KEYS.EXAM_BREAKDOWNS_STORE];
+  const rawRemarksStore = rawStorage[SVA_STORAGE_KEYS.EXAM_REMARKS_STORE];
   const rawSelectedExam = rawStorage[SVA_STORAGE_KEYS.SELECTED_EXAM];
+  const rawLiveExam = rawStorage[SVA_STORAGE_KEYS.LIVE_EXAM];
+  const rawLiveCoScholasticExams = rawStorage[SVA_STORAGE_KEYS.LIVE_CO_SCHOLASTIC_EXAMS];
   const rawSelectedClass = rawStorage[SVA_STORAGE_KEYS.SELECTED_CLASS];
+  const rawReportCardTemplates = rawStorage[SVA_STORAGE_KEYS.REPORT_CARD_TEMPLATES];
+  const rawExamTemplateAssignments = rawStorage[SVA_STORAGE_KEYS.EXAM_TEMPLATE_ASSIGNMENTS];
   const rawUpdatedAt = rawStorage[SVA_STORAGE_KEYS.UPDATED_AT];
 
   const hasSavedData = Boolean(
@@ -308,8 +373,12 @@ export function parseStoredErpState(
       rawStudents ||
       rawMarksStore ||
       rawBreakdownsStore ||
+      rawRemarksStore ||
       rawSelectedExam ||
-      rawSelectedClass
+      rawLiveExam ||
+      rawSelectedClass ||
+      rawReportCardTemplates ||
+      rawExamTemplateAssignments
   );
 
   if (!hasSavedData) {
@@ -380,6 +449,49 @@ export function parseStoredErpState(
     } catch {}
   }
 
+  let examRemarksStore: ExamRemarksStore | undefined = defaultState.examRemarksStore;
+  if (rawRemarksStore) {
+    try {
+      const parsed = JSON.parse(rawRemarksStore);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        examRemarksStore = parsed;
+      }
+    } catch {}
+  }
+
+  let reportCardTemplates: ReportCardTemplateConfig[] | undefined =
+    defaultState.reportCardTemplates;
+  if (rawReportCardTemplates) {
+    try {
+      const parsed = JSON.parse(rawReportCardTemplates);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed
+          .map((item) => sanitizeReportCardTemplate(item))
+          .filter((item): item is ReportCardTemplateConfig => Boolean(item));
+        if (cleaned.length > 0) {
+          reportCardTemplates = cleaned;
+        }
+      }
+    } catch {}
+  }
+
+  let examTemplateAssignments: ExamTemplateAssignmentMap | undefined =
+    defaultState.examTemplateAssignments;
+  if (rawExamTemplateAssignments) {
+    try {
+      const parsed = JSON.parse(rawExamTemplateAssignments);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const cleaned: ExamTemplateAssignmentMap = {};
+        Object.entries(parsed).forEach(([k, v]) => {
+          if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
+            cleaned[k.trim().slice(0, 60)] = v.trim().slice(0, 80);
+          }
+        });
+        examTemplateAssignments = cleaned;
+      }
+    } catch {}
+  }
+
   const availableExamIds = Object.keys(examConfigs);
   let selectedExam = defaultState.selectedExam;
   if (rawSelectedExam && rawSelectedExam.trim()) {
@@ -391,6 +503,26 @@ export function parseStoredErpState(
     }
   } else if (availableExamIds.length > 0 && !availableExamIds.includes(selectedExam)) {
     selectedExam = availableExamIds[0];
+  }
+
+  const liveExamId = resolveLiveExamId({
+    liveExamId: rawLiveExam,
+    selectedExam,
+    examConfigs,
+  });
+
+  let liveCoScholasticExamIds: string[] | undefined = defaultState.liveCoScholasticExamIds;
+  if (rawLiveCoScholasticExams) {
+    try {
+      const parsed = JSON.parse(rawLiveCoScholasticExams);
+      if (Array.isArray(parsed)) {
+        liveCoScholasticExamIds = resolveLiveCoScholasticExamIds({
+          liveCoScholasticExamIds: parsed,
+          liveExamId,
+          examConfigs,
+        });
+      }
+    } catch {}
   }
 
   const knownSections = new Set<string>([
@@ -421,11 +553,16 @@ export function parseStoredErpState(
       updatedAt,
       selectedClass,
       selectedExam,
+      liveExamId,
+      ...(Array.isArray(liveCoScholasticExamIds) ? { liveCoScholasticExamIds } : {}),
       classes,
       examConfigs,
       students,
       examMarksStore,
       examBreakdownsStore,
+      examRemarksStore,
+      ...(reportCardTemplates ? { reportCardTemplates } : {}),
+      ...(examTemplateAssignments ? { examTemplateAssignments } : {}),
     },
   };
 }
@@ -453,11 +590,14 @@ export function switchExamState(params: {
   initialConfigs: Record<string, ExamConfig>;
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore?: ExamRemarksStore;
   overrideTargetConfig?: ExamConfig;
+  classes?: ClassDefinition[];
 }): {
   nextRoster: StudentReportRow[];
   nextMarksStore: ExamMarksStore;
   nextBreakdownsStore: ExamBreakdownsStore;
+  nextRemarksStore: ExamRemarksStore;
 } {
   const {
     students,
@@ -467,17 +607,24 @@ export function switchExamState(params: {
     initialConfigs,
     examMarksStore,
     examBreakdownsStore,
+    examRemarksStore,
     overrideTargetConfig,
+    classes,
   } = params;
 
-  // 1. Save current exam's marks & breakdowns into stores
+  // 1. Save current exam's marks, breakdowns, and remarks into stores
   const currentMarksSnapshot: Record<string, Record<string, number | 'AB' | null>> = {};
   const currentBdsSnapshot: Record<string, Record<string, SubjectBreakdown>> = {};
+  const currentRemarksSnapshot: Record<string, StudentExamRemarks> = {};
   students.forEach((s) => {
     currentMarksSnapshot[s.id] = { ...s.marks };
     if (s.breakdowns) {
       currentBdsSnapshot[s.id] = { ...s.breakdowns };
     }
+    currentRemarksSnapshot[s.id] = {
+      customRemarks: s.customRemarks || '',
+      subjectRemarks: s.subjectRemarks ? { ...s.subjectRemarks } : {},
+    };
   });
 
   const updatedMarksStore: ExamMarksStore = {
@@ -488,18 +635,25 @@ export function switchExamState(params: {
     ...examBreakdownsStore,
     [currentExam]: currentBdsSnapshot,
   };
+  const updatedRemarksStore: ExamRemarksStore = {
+    ...(examRemarksStore || {}),
+    [currentExam]: currentRemarksSnapshot,
+  };
 
   if (targetExam === currentExam) {
     return {
       nextRoster: students,
       nextMarksStore: updatedMarksStore,
       nextBreakdownsStore: updatedBreakdownsStore,
+      nextRemarksStore: updatedRemarksStore,
     };
   }
 
-  // 2. Load target exam marks & breakdowns WITHOUT leaking marks from currentExam
+  // 2. Load target exam marks, breakdowns, and remarks WITHOUT leaking from currentExam
   const targetMarks = updatedMarksStore[targetExam] || {};
   const targetBds = updatedBreakdownsStore[targetExam] || {};
+  const hasStoredTargetRemarks = Boolean(examRemarksStore && targetExam in examRemarksStore);
+  const targetRemarks = updatedRemarksStore[targetExam] || {};
   const targetCfg =
     overrideTargetConfig ||
     examConfigs[targetExam] ||
@@ -513,6 +667,7 @@ export function switchExamState(params: {
 
   const nextMarksForTarget: Record<string, Record<string, number | 'AB' | null>> = {};
   const nextBdsForTarget: Record<string, Record<string, SubjectBreakdown>> = {};
+  const nextRemarksForTarget: Record<string, StudentExamRemarks> = {};
 
   const nextRoster = students.map((s) => {
     const existingMarks = targetMarks[s.id];
@@ -523,7 +678,7 @@ export function switchExamState(params: {
       ? { ...targetBds[s.id] }
       : {};
 
-    const effCfg = getEffectiveExamConfigForClass(targetCfg, s.section);
+    const effCfg = getEffectiveExamConfigForClass(targetCfg, s.section, classes);
     effCfg.subjects.forEach((sub) => {
       if (!(sub.name in m)) {
         m[sub.name] = null;
@@ -553,10 +708,31 @@ export function switchExamState(params: {
       nextBdsForTarget[s.id] = { ...bds };
     }
 
+    const storedTargetRem = targetRemarks[s.id];
+    const nextCustomRemarks = hasStoredTargetRemarks
+      ? storedTargetRem?.customRemarks ?? ''
+      : examRemarksStore
+      ? ''
+      : s.customRemarks;
+    const nextSubjectRemarks = hasStoredTargetRemarks
+      ? { ...(storedTargetRem?.subjectRemarks || {}) }
+      : examRemarksStore
+      ? {}
+      : s.subjectRemarks
+      ? { ...s.subjectRemarks }
+      : {};
+
+    nextRemarksForTarget[s.id] = {
+      customRemarks: nextCustomRemarks || '',
+      subjectRemarks: { ...nextSubjectRemarks },
+    };
+
     return {
       ...s,
       marks: m,
       breakdowns: bds,
+      customRemarks: nextCustomRemarks,
+      subjectRemarks: nextSubjectRemarks,
     };
   });
 
@@ -569,6 +745,10 @@ export function switchExamState(params: {
     nextBreakdownsStore: {
       ...updatedBreakdownsStore,
       [targetExam]: nextBdsForTarget,
+    },
+    nextRemarksStore: {
+      ...updatedRemarksStore,
+      [targetExam]: nextRemarksForTarget,
     },
   };
 }
@@ -592,7 +772,7 @@ export function parseSpreadsheetMarkInput(
   }
   const parsed = Number(trimmed);
   if (Number.isFinite(parsed)) {
-    const clamped = Math.min(maxMark, Math.max(0, parsed));
+    const clamped = Math.min(maxMark, Math.max(0, Math.round(parsed * 100) / 100));
     return { valid: true, value: clamped };
   }
   return { valid: false, value: previousValue ?? null };
@@ -631,6 +811,7 @@ export function migrateRenamedSubjectInStudents(params: {
   students: StudentReportRow[];
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore?: ExamRemarksStore;
   examId: string;
   activeExamId: string;
   oldName: string;
@@ -639,11 +820,13 @@ export function migrateRenamedSubjectInStudents(params: {
   students: StudentReportRow[];
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore: ExamRemarksStore;
 } {
   const {
     students,
     examMarksStore,
     examBreakdownsStore,
+    examRemarksStore = {},
     examId,
     activeExamId,
     oldName,
@@ -653,7 +836,7 @@ export function migrateRenamedSubjectInStudents(params: {
   const trimmedOld = oldName.trim();
   const trimmedNew = newName.trim();
   if (!trimmedOld || !trimmedNew || trimmedOld === trimmedNew) {
-    return { students, examMarksStore, examBreakdownsStore };
+    return { students, examMarksStore, examBreakdownsStore, examRemarksStore };
   }
 
   const renameRecordKey = <T>(rec: Record<string, T> | undefined): Record<string, T> | undefined => {
@@ -675,10 +858,7 @@ export function migrateRenamedSubjectInStudents(params: {
           breakdowns: renameRecordKey(st.breakdowns),
           subjectRemarks: renameRecordKey(st.subjectRemarks),
         }))
-      : students.map((st) => ({
-          ...st,
-          subjectRemarks: renameRecordKey(st.subjectRemarks),
-        }));
+      : students;
 
   const nextMarksForExam: Record<string, Record<string, number | 'AB' | null>> = {};
   const existingExamMarks = examMarksStore[examId] || {};
@@ -692,6 +872,15 @@ export function migrateRenamedSubjectInStudents(params: {
     nextBdsForExam[stuId] = renameRecordKey(bd) || bd;
   });
 
+  const nextRemarksForExam: Record<string, StudentExamRemarks> = {};
+  const existingExamRems = examRemarksStore[examId] || {};
+  Object.entries(existingExamRems).forEach(([stuId, remObj]) => {
+    nextRemarksForExam[stuId] = {
+      ...remObj,
+      subjectRemarks: renameRecordKey(remObj?.subjectRemarks) || remObj?.subjectRemarks,
+    };
+  });
+
   return {
     students: nextStudents,
     examMarksStore: {
@@ -702,16 +891,22 @@ export function migrateRenamedSubjectInStudents(params: {
       ...examBreakdownsStore,
       [examId]: nextBdsForExam,
     },
+    examRemarksStore: {
+      ...examRemarksStore,
+      [examId]: nextRemarksForExam,
+    },
   };
 }
 
 export function removeStudentFromErpStores(
   examMarksStore: ExamMarksStore,
   examBreakdownsStore: ExamBreakdownsStore,
-  studentId: string
+  studentId: string,
+  examRemarksStore?: ExamRemarksStore
 ): {
   examMarksStore: ExamMarksStore;
   examBreakdownsStore: ExamBreakdownsStore;
+  examRemarksStore: ExamRemarksStore;
 } {
   const nextMarksStore: ExamMarksStore = {};
   Object.entries(examMarksStore || {}).forEach(([exId, examMap]) => {
@@ -735,9 +930,21 @@ export function removeStudentFromErpStores(
     }
   });
 
+  const nextRemarksStore: ExamRemarksStore = {};
+  Object.entries(examRemarksStore || {}).forEach(([exId, remMap]) => {
+    if (remMap && studentId in remMap) {
+      const copied = { ...remMap };
+      delete copied[studentId];
+      nextRemarksStore[exId] = copied;
+    } else {
+      nextRemarksStore[exId] = remMap;
+    }
+  });
+
   return {
     examMarksStore: nextMarksStore,
     examBreakdownsStore: nextBreakdownsStore,
+    examRemarksStore: nextRemarksStore,
   };
 }
 
@@ -1107,7 +1314,7 @@ export function createStudentRecord(params: {
   const defaultBreakdowns: Record<string, SubjectBreakdown> = {};
 
   if (activeCfg) {
-    const eff = getEffectiveExamConfigForClass(activeCfg, targetSection);
+    const eff = getEffectiveExamConfigForClass(activeCfg, targetSection, classes);
     eff.subjects.forEach((sub) => {
       const defMark = Math.round((sub.maxMarks || 100) * 0.8);
       defaultMarks[sub.name] = defMark;
@@ -1147,7 +1354,7 @@ export function createStudentRecord(params: {
   const examBreakdownsStoreUpdates: Record<string, Record<string, SubjectBreakdown>> = {};
 
   Object.entries(examConfigs).forEach(([exId, exCfg]) => {
-    const eff = getEffectiveExamConfigForClass(exCfg, targetSection);
+    const eff = getEffectiveExamConfigForClass(exCfg, targetSection, classes);
     const exMarks: Record<string, number | 'AB' | null> = {};
     const exBds: Record<string, SubjectBreakdown> = {};
     eff.subjects.forEach((sub) => {

@@ -97,7 +97,8 @@ test('normalizeSheetHouseValue handles case-insensitive & unique prefixes safely
   assert.equal(normalizeSheetHouseValue('SHIVNERI'), 'Shivneri');
   assert.equal(normalizeSheetHouseValue('sin'), 'Sinhagad');
   assert.equal(normalizeSheetHouseValue('sh'), 'Shivneri');
-  assert.equal(normalizeSheetHouseValue('pratap'), 'Pratapgad');
+  assert.equal(normalizeSheetHouseValue('tor'), 'Torna');
+  assert.equal(normalizeSheetHouseValue('pratap'), 'Torna');
   // Ambiguous prefix 's' matches Sinhagad & Shivneri -> null
   assert.equal(normalizeSheetHouseValue('s'), null);
   assert.equal(normalizeSheetHouseValue('Unknown'), null);
@@ -135,7 +136,7 @@ test('applyTsvPasteToStudents updates multi-row multi-col range & merges both at
     startRow: 0,
     startCol: 2,
     tsvText:
-      '14/06/2014\tVijay Patil\tAsha Patil\tpratapgad\t150\t40\t35\t36\n15-07-2014\tNitin K\tRina K\tshiv\t149\t39\t34\t36\n',
+      '14/06/2014\tVijay Patil\tAsha Patil\ttorna\t150\t40\t35\t36\n15-07-2014\tNitin K\tRina K\tshiv\t149\t39\t34\t36\n',
   });
 
   assert.equal(res.updatedRowCount, 2);
@@ -144,7 +145,7 @@ test('applyTsvPasteToStudents updates multi-row multi-col range & merges both at
     dob: '2014-06-14',
     fatherName: 'Vijay Patil',
     motherName: 'Asha Patil',
-    house: 'Pratapgad',
+    house: 'Torna',
     height: '150',
     weight: '40',
     attendance: '35/36',

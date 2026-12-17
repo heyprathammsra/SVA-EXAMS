@@ -2,7 +2,6 @@ import {
   ExamConfig,
   StudentReportRow,
   SubjectBreakdown,
-  getClassGradeFromSection,
   getEffectiveExamConfigForClass,
   mergePulledStudentsWithRoster,
   syncBreakdownWithTotal,

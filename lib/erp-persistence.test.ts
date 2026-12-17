@@ -252,6 +252,8 @@ test('parseSpreadsheetMarkInput handles AB typing, clamping, blank, and ignores 
   assert.deepEqual(parseSpreadsheetMarkInput('ABb', 100, 'AB'), { valid: true, value: 'AB' });
   assert.deepEqual(parseSpreadsheetMarkInput('120', 80, 50), { valid: true, value: 80 });
   assert.deepEqual(parseSpreadsheetMarkInput('-5', 100, 50), { valid: true, value: 0 });
+  assert.deepEqual(parseSpreadsheetMarkInput('17.5', 25, null), { valid: true, value: 17.5 });
+  assert.deepEqual(parseSpreadsheetMarkInput('17.567', 25, null), { valid: true, value: 17.57 });
   assert.deepEqual(parseSpreadsheetMarkInput('abc', 100, 72), { valid: false, value: 72 });
 });
 
@@ -397,7 +399,7 @@ test('addClassDefinition, updateClassDefinition, and deleteClassDefinition maint
     dob: '2011-05-14',
     fatherName: 'Suresh Patil',
     motherName: 'Kavita Patil',
-    house: 'Pratapgad',
+    house: 'Torna',
     height: '154',
     weight: '44',
     attendance: '29',
@@ -405,7 +407,7 @@ test('addClassDefinition, updateClassDefinition, and deleteClassDefinition maint
   });
   assert.equal(createdRes.createdStudent.class, 'Class 10');
   assert.equal(createdRes.createdStudent.section, 'Lotus');
-  assert.equal(createdRes.createdStudent.house, 'Pratapgad');
+  assert.equal(createdRes.createdStudent.house, 'Torna');
   assert.equal(createdRes.createdStudent.attendance, '29/32');
   assert.deepEqual(parseAttendanceParts(createdRes.createdStudent.attendance), {
     present: '29',

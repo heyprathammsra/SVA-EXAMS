@@ -1,25 +1,38 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildTeacherCoverageMatrix,
+  canUserEditCoScholasticExam,
+  canUserEditCoScholasticKey,
+  canUserEditExam,
   canUserEditSubjectInClass,
   canUserViewSection,
   didTeacherPermissionsChange,
   filterImportedStudentsForRole,
+  getAllowedCoScholasticKeysForUser,
   getDefaultTeacherScopesForSection,
   getEditableSubjectsForClass,
   getVisibleSectionsForUser,
   getVisibleSubjectsForClass,
   isClassTeacherForSection,
+  isCoScholasticSpecialist,
   NOT_A_CLASS_TEACHER_VALUE,
   normalizeTeacherProfile,
   removeSectionFromTeacherProfile,
   renameSectionInTeacherProfile,
   renameSubjectInTeacherProfile,
+  resolveInitialSpecialistExam,
   resolveInitialTeacherExam,
   resolveInitialTeacherSection,
+  resolveLiveCoScholasticExamIds,
 } from './teacher-permissions';
+import { buildProjectedStateJson } from './erp-state-projection';
 import { sanitizeAndValidateErpState } from './erp-security';
-import { PersistedErpState } from './erp-persistence';
+import {
+  PersistedErpState,
+  removeStudentFromErpStores,
+  switchExamState,
+} from './erp-persistence';
 
 const ALL_CLASSES = ['Sparkle', 'Twinkle', 'Topaz', 'Jade', 'Garnet', 'Emerald', 'Ruby', 'Diamond'];
 const ALL_SUBJECTS = [
@@ -553,4 +566,514 @@ describe('teacher-permissions & class-subject mapping', () => {
       false
     );
   });
+
+  it('enforces Live Exam lock for teachers while allowing Admin to edit any exam', () => {
+    assert.equal(canUserEditExam('SA-1', 'SA-1', 'teacher'), true);
+    assert.equal(canUserEditExam('PT-1', 'SA-1', 'teacher'), false);
+    assert.equal(canUserEditExam('PT-1', 'SA-1', 'admin'), true);
+    assert.equal(canUserEditExam('SA-1', 'SA-1', 'admin'), true);
+
+    const teacher = normalizeTeacherProfile({
+      name: 'Anita',
+      username: 'anita',
+      assignedSubject: 'Maths',
+      assignedClasses: ['Sparkle'],
+      classTeacherOf: null,
+    });
+
+    const baseState: PersistedErpState = {
+      version: 1,
+      initialized: true,
+      updatedAt: 1000,
+      selectedClass: 'Sparkle',
+      selectedExam: 'SA-1',
+      liveExamId: 'SA-1',
+      classes: [{ id: 'c1', grade: 'Class 6', section: 'Sparkle' }],
+      examConfigs: {
+        'PT-1': {
+          id: 'PT-1',
+          name: 'Periodic Test 1',
+          code: 'PT-1',
+          totalFormula: 'SUM',
+          subjects: [{ name: 'Maths', maxMarks: 20, passMarks: 7 }],
+        },
+        'SA-1': {
+          id: 'SA-1',
+          name: 'Summative Assessment 1',
+          code: 'SA-1',
+          totalFormula: 'SUM',
+          subjects: [{ name: 'Maths', maxMarks: 100, passMarks: 33 }],
+        },
+      },
+      students: [
+        {
+          id: 's1',
+          rollNo: '01',
+          name: 'Aarav',
+          section: 'Sparkle',
+          class: '6',
+          marks: { Maths: 88 },
+          subjectRemarks: { Maths: 'Live remark' },
+        },
+      ],
+      examMarksStore: {
+        'PT-1': { s1: { Maths: 18 } },
+        'SA-1': { s1: { Maths: 88 } },
+      },
+      examBreakdownsStore: {},
+      examRemarksStore: {
+        'PT-1': { s1: { customRemarks: '', subjectRemarks: { Maths: 'Old PT-1 remark' } } },
+        'SA-1': { s1: { customRemarks: '', subjectRemarks: { Maths: 'Live remark' } } },
+      },
+    };
+
+    // Teacher attempts to tamper with archived PT-1 marks & remarks, change liveExamId, and edit live SA-1
+    const incomingTeacherAttempt: PersistedErpState = {
+      ...baseState,
+      liveExamId: 'PT-1', // teacher trying to unlock PT-1
+      students: [
+        {
+          ...baseState.students[0],
+          marks: { Maths: 95 },
+          subjectRemarks: { Maths: 'Updated live remark' },
+        },
+      ],
+      examMarksStore: {
+        'PT-1': { s1: { Maths: 5 } }, // must be rejected
+        'SA-1': { s1: { Maths: 95 } }, // allowed
+      },
+      examRemarksStore: {
+        'PT-1': { s1: { customRemarks: '', subjectRemarks: { Maths: 'Tampered old remark' } } },
+        'SA-1': { s1: { customRemarks: '', subjectRemarks: { Maths: 'Updated live remark' } } },
+      },
+    };
+
+    const sanitized = sanitizeAndValidateErpState(
+      incomingTeacherAttempt,
+      baseState,
+      'teacher',
+      2000,
+      teacher
+    );
+
+    // Live exam stays SA-1
+    assert.equal(sanitized.liveExamId, 'SA-1');
+    // Archived PT-1 marks & remarks remain untouched
+    assert.equal(sanitized.examMarksStore['PT-1'].s1.Maths, 18);
+    assert.equal(
+      sanitized.examRemarksStore?.['PT-1']?.s1?.subjectRemarks?.Maths,
+      'Old PT-1 remark'
+    );
+    // Live SA-1 marks & remarks are updated
+    assert.equal(sanitized.examMarksStore['SA-1'].s1.Maths, 95);
+    assert.equal(
+      sanitized.examRemarksStore?.['SA-1']?.s1?.subjectRemarks?.Maths,
+      'Updated live remark'
+    );
+
+    // Legacy server state without explicit liveExamId still resolves selectedExam (SA-1) as live and blocks PT-1 edits
+    const legacyServerState: PersistedErpState = {
+      ...baseState,
+      liveExamId: undefined,
+    };
+    const sanitizedLegacy = sanitizeAndValidateErpState(
+      incomingTeacherAttempt,
+      legacyServerState,
+      'teacher',
+      2100,
+      teacher
+    );
+    assert.equal(sanitizedLegacy.liveExamId, 'SA-1');
+    assert.equal(sanitizedLegacy.examMarksStore['PT-1'].s1.Maths, 18);
+    assert.equal(
+      sanitizedLegacy.examRemarksStore?.['PT-1']?.s1?.subjectRemarks?.Maths,
+      'Old PT-1 remark'
+    );
+
+    // Admin can still edit archived PT-1 marks & remarks freely
+    const adminArchivedEdit = sanitizeAndValidateErpState(
+      {
+        ...baseState,
+        selectedExam: 'PT-1',
+        liveExamId: 'SA-1',
+        students: [
+          {
+            ...baseState.students[0],
+            marks: { Maths: 19 },
+            customRemarks: 'Admin PT-1 overall remark',
+            subjectRemarks: { Maths: 'Admin PT-1 maths remark' },
+          },
+        ],
+        examMarksStore: {
+          ...baseState.examMarksStore,
+          'PT-1': { s1: { Maths: 19 } },
+        },
+        examRemarksStore: {
+          ...baseState.examRemarksStore,
+          'PT-1': {
+            s1: {
+              customRemarks: 'Admin PT-1 overall remark',
+              subjectRemarks: { Maths: 'Admin PT-1 maths remark' },
+            },
+          },
+        },
+      },
+      baseState,
+      'admin',
+      2200,
+      null
+    );
+    assert.equal(adminArchivedEdit.liveExamId, 'SA-1');
+    assert.equal(adminArchivedEdit.examMarksStore['PT-1'].s1.Maths, 19);
+    assert.equal(
+      adminArchivedEdit.examRemarksStore?.['PT-1']?.s1?.subjectRemarks?.Maths,
+      'Admin PT-1 maths remark'
+    );
+  });
+
+  it('keeps per-exam remarks isolated when switching exams and cleans them on student removal', () => {
+    const configs = {
+      'PT-1': {
+        id: 'PT-1',
+        name: 'Periodic Test 1',
+        code: 'PT-1',
+        totalFormula: 'SUM' as const,
+        subjects: [{ name: 'Maths', maxMarks: 25, passMarks: 8 }],
+      },
+      'SA-1': {
+        id: 'SA-1',
+        name: 'Summative Assessment 1',
+        code: 'SA-1',
+        totalFormula: 'SUM' as const,
+        subjects: [{ name: 'Maths', maxMarks: 100, passMarks: 33 }],
+      },
+    };
+
+    const switchedToPt1 = switchExamState({
+      students: [
+        {
+          id: 's1',
+          rollNo: '01',
+          name: 'Aarav',
+          section: 'Sparkle',
+          class: '6',
+          marks: { Maths: 90 },
+          customRemarks: 'SA-1 overall',
+          subjectRemarks: { Maths: 'SA-1 maths remark' },
+        },
+      ],
+      currentExam: 'SA-1',
+      targetExam: 'PT-1',
+      examConfigs: configs,
+      initialConfigs: configs,
+      examMarksStore: {
+        'PT-1': { s1: { Maths: 22 } },
+        'SA-1': { s1: { Maths: 90 } },
+      },
+      examBreakdownsStore: {},
+      examRemarksStore: {
+        'PT-1': { s1: { customRemarks: 'PT-1 overall', subjectRemarks: { Maths: 'PT-1 maths remark' } } },
+        'SA-1': { s1: { customRemarks: 'SA-1 overall', subjectRemarks: { Maths: 'SA-1 maths remark' } } },
+      },
+    });
+
+    assert.equal(switchedToPt1.nextRoster[0].customRemarks, 'PT-1 overall');
+    assert.equal(switchedToPt1.nextRoster[0].subjectRemarks?.Maths, 'PT-1 maths remark');
+    assert.equal(switchedToPt1.nextRemarksStore['SA-1'].s1.subjectRemarks?.Maths, 'SA-1 maths remark');
+
+    const cleaned = removeStudentFromErpStores(
+      switchedToPt1.nextMarksStore,
+      switchedToPt1.nextBreakdownsStore,
+      's1',
+      switchedToPt1.nextRemarksStore
+    );
+    assert.equal('s1' in (cleaned.examMarksStore['PT-1'] || {}), false);
+    assert.equal('s1' in (cleaned.examRemarksStore['PT-1'] || {}), false);
+    assert.equal('s1' in (cleaned.examRemarksStore['SA-1'] || {}), false);
+  });
+
+  it('builds a teacher coverage matrix flagging missing class teachers, unassigned subjects, and overlaps', () => {
+    const t1 = normalizeTeacherProfile({
+      name: 'Anita',
+      username: 'anita',
+      assignedSubject: 'Maths',
+      assignedClasses: ['Sparkle', 'Twinkle'],
+      classTeacherOf: 'Sparkle',
+    });
+    const t2 = normalizeTeacherProfile({
+      name: 'Pratham',
+      username: 'pratham',
+      assignedSubject: 'Maths',
+      assignedClasses: ['Sparkle'],
+      classTeacherOf: 'Sparkle',
+    });
+
+    const matrix = buildTeacherCoverageMatrix({
+      teachers: [t1, t2],
+      sections: ['Sparkle', 'Twinkle'],
+      subjects: ['Maths', 'Science'],
+    });
+
+    assert.equal(matrix.totalSlots, 4);
+    assert.equal(matrix.coveredSlots, 2);
+    assert.equal(matrix.unassignedSlots, 2);
+    assert.equal(matrix.overlapSlots, 1);
+    assert.equal(matrix.classesMissingClassTeacher, 1);
+    assert.equal(matrix.classesWithClassTeacherConflict, 1);
+
+    const sparkle = matrix.rows.find((r) => r.section === 'Sparkle');
+    assert.ok(sparkle);
+    assert.equal(sparkle.classTeacherStatus, 'conflict');
+    assert.equal(sparkle.slots.find((s) => s.subject === 'Maths')?.status, 'overlap');
+    assert.equal(sparkle.slots.find((s) => s.subject === 'Science')?.status, 'unassigned');
+
+    const twinkle = matrix.rows.find((r) => r.section === 'Twinkle');
+    assert.ok(twinkle);
+    assert.equal(twinkle.classTeacherStatus, 'missing');
+    assert.equal(twinkle.slots.find((s) => s.subject === 'Maths')?.status, 'assigned');
+  });
+
+  it('grants Page 3 specialists access to all classes, assigned keys only, and zero academic subjects', () => {
+    const specialist = normalizeTeacherProfile({
+      name: 'Coach Vikram',
+      username: 'vikram',
+      teacherType: 'co_scholastic',
+      allowedCoScholasticKeys: ['sports', 'yoga', 'invalidKey' as unknown as string],
+      assignedSubject: 'Sports Teacher',
+      assignedClasses: ['Sparkle'], // ignored for co_scholastic
+      classTeacherOf: 'Sparkle', // forced null for co_scholastic
+    });
+
+    assert.equal(isCoScholasticSpecialist(specialist), true);
+    assert.equal(specialist.classTeacherOf, null);
+    assert.deepEqual(specialist.assignedClasses, []);
+    assert.deepEqual(specialist.allowedCoScholasticKeys, ['sports', 'yoga']);
+
+    // All sections visible, including 'all', while zero academic subjects are visible/editable
+    assert.deepEqual(getVisibleSectionsForUser(ALL_CLASSES, 'teacher', specialist), ALL_CLASSES);
+    assert.equal(canUserViewSection('Diamond', 'teacher', specialist), true);
+    assert.equal(canUserViewSection('all', 'teacher', specialist), true);
+    assert.deepEqual(getVisibleSubjectsForClass(ALL_SUBJECTS, 'Sparkle', 'teacher', specialist), []);
+    assert.deepEqual(getEditableSubjectsForClass(ALL_SUBJECTS, 'Sparkle', 'teacher', specialist), []);
+    assert.equal(canUserEditSubjectInClass('Sparkle', 'Maths', 'teacher', specialist), false);
+
+    // Key-level allowlist
+    assert.deepEqual(getAllowedCoScholasticKeysForUser('teacher', specialist), ['sports', 'yoga']);
+    assert.equal(canUserEditCoScholasticKey('Diamond', 'sports', 'teacher', specialist), true);
+    assert.equal(canUserEditCoScholasticKey('Diamond', 'yoga', 'teacher', specialist), true);
+    assert.equal(canUserEditCoScholasticKey('Diamond', 'artEdIndicator', 'teacher', specialist), false);
+
+    // Regular Class Teacher retains all 15 keys for their own class
+    const classTeacher = normalizeTeacherProfile({
+      name: 'Sneha',
+      username: 'sneha',
+      assignedSubject: 'Science',
+      assignedClasses: ['Diamond'],
+      classTeacherOf: 'Diamond',
+    });
+    assert.equal(getAllowedCoScholasticKeysForUser('teacher', classTeacher).length, 15);
+    assert.equal(canUserEditCoScholasticKey('Diamond', 'sports', 'teacher', classTeacher), true);
+    assert.equal(canUserEditCoScholasticKey('Sparkle', 'sports', 'teacher', classTeacher), false);
+
+    // Excluded from academic coverage matrix
+    const matrix = buildTeacherCoverageMatrix({
+      teachers: [specialist, classTeacher],
+      sections: ['Diamond'],
+      subjects: ['Science'],
+    });
+    assert.equal(matrix.rows[0].slots[0].teachers.length, 1);
+  });
+
+  it('enforces SA-only live exam rules and initial SA exam resolution for specialists', () => {
+    const specialist = normalizeTeacherProfile({
+      name: 'Music Teacher',
+      username: 'music',
+      teacherType: 'co_scholastic',
+      allowedCoScholasticKeys: ['aestheticPerformingArts'],
+      assignedSubject: 'Music Teacher',
+    });
+
+    const examConfigs = {
+      'PT-1': {
+        id: 'PT-1',
+        name: 'Periodic Test 1',
+        code: 'PT-1',
+        totalFormula: 'SUM' as const,
+        subjects: [{ name: 'English', maxMarks: 25, passMarks: 8 }],
+      },
+      'SA-1': {
+        id: 'SA-1',
+        name: 'Summative Assessment 1',
+        code: 'SA-1',
+        totalFormula: 'SUM' as const,
+        subjects: [{ name: 'English', maxMarks: 100, passMarks: 33 }],
+      },
+      'SA-2': {
+        id: 'SA-2',
+        name: 'Summative Assessment 2',
+        code: 'SA-2',
+        totalFormula: 'SUM' as const,
+        subjects: [{ name: 'English', maxMarks: 100, passMarks: 33 }],
+      },
+    };
+
+    // Unset liveCoScholasticExamIds falls back to liveExamId ONLY when it's an SA exam
+    assert.deepEqual(
+      resolveLiveCoScholasticExamIds({ liveCoScholasticExamIds: undefined, liveExamId: 'SA-1', examConfigs }),
+      ['SA-1']
+    );
+    assert.deepEqual(
+      resolveLiveCoScholasticExamIds({ liveCoScholasticExamIds: undefined, liveExamId: 'PT-1', examConfigs }),
+      []
+    );
+    // Explicit array strips any PT exam IDs
+    assert.deepEqual(
+      resolveLiveCoScholasticExamIds({
+        liveCoScholasticExamIds: ['PT-1', 'SA-2', 'SA-1'],
+        liveExamId: 'PT-1',
+        examConfigs,
+      }),
+      ['SA-2', 'SA-1']
+    );
+
+    // Edit permission checks: only SA exams inside liveCoScholasticExamIds
+    assert.equal(
+      canUserEditCoScholasticExam({
+        examId: 'SA-2',
+        liveExamId: 'PT-1',
+        liveCoScholasticExamIds: ['SA-2'],
+        examConfigs,
+        role: 'teacher',
+        profile: specialist,
+      }),
+      true
+    );
+    assert.equal(
+      canUserEditCoScholasticExam({
+        examId: 'PT-1',
+        liveExamId: 'PT-1',
+        liveCoScholasticExamIds: ['PT-1', 'SA-2'],
+        examConfigs,
+        role: 'teacher',
+        profile: specialist,
+      }),
+      false
+    );
+    assert.equal(
+      canUserEditCoScholasticExam({
+        examId: 'SA-1',
+        liveExamId: 'SA-1',
+        liveCoScholasticExamIds: ['SA-2'],
+        examConfigs,
+        role: 'teacher',
+        profile: specialist,
+      }),
+      false
+    );
+
+    // Initial specialist exam lands on Live SA exam and never PT
+    assert.equal(
+      resolveInitialSpecialistExam({
+        preferredExam: 'PT-1',
+        liveExamId: 'PT-1',
+        liveCoScholasticExamIds: ['SA-2'],
+        examConfigs,
+      }),
+      'SA-2'
+    );
+    assert.equal(
+      resolveInitialSpecialistExam({
+        preferredExam: 'PT-1',
+        liveExamId: 'PT-1',
+        liveCoScholasticExamIds: [],
+        examConfigs,
+      }),
+      'SA-1'
+    );
+  });
+
+  it('completely strips student marks, breakdowns, remarks, personal details, and templates for specialists in buildProjectedStateJson', () => {
+    const specialist = normalizeTeacherProfile({
+      name: 'Art Teacher',
+      username: 'art',
+      teacherType: 'co_scholastic',
+      allowedCoScholasticKeys: ['artEdIndicator'],
+      assignedSubject: 'Art Teacher',
+    });
+
+    const fullState: PersistedErpState = {
+      version: 1,
+      initialized: true,
+      updatedAt: 5000,
+      selectedClass: 'Sparkle',
+      selectedExam: 'SA-1',
+      liveExamId: 'SA-1',
+      liveCoScholasticExamIds: ['SA-1'],
+      classes: [{ id: 'c1', grade: 'Class 6', section: 'Sparkle' }],
+      examConfigs: {
+        'SA-1': {
+          id: 'SA-1',
+          name: 'Summative Assessment 1',
+          code: 'SA-1',
+          totalFormula: 'SUM',
+          subjects: [{ name: 'Maths', maxMarks: 100, passMarks: 33 }],
+        },
+      },
+      students: [
+        {
+          id: 's1',
+          rollNo: '01',
+          name: 'Aarav',
+          admissionNo: 'ADM-999',
+          dob: '2014-01-01',
+          fatherName: 'Raj',
+          motherName: 'Priya',
+          house: 'Shivneri',
+          height: '140',
+          weight: '35',
+          attendance: '28/30',
+          section: 'Sparkle',
+          class: '6',
+          marks: { Maths: 92 },
+          breakdowns: { Maths: { penPaper: 72, writtenExam: 20 } },
+          subjectRemarks: { Maths: 'Secret academic remark' },
+          customRemarks: 'Overall secret remark',
+          coScholastic: { sports: 'Active', artEdIndicator: 'Creative' },
+        },
+      ],
+      examMarksStore: { 'SA-1': { s1: { Maths: 92 } } },
+      examBreakdownsStore: { 'SA-1': { s1: { Maths: { penPaper: 72 } } } },
+      examRemarksStore: {
+        'SA-1': { s1: { customRemarks: 'Overall secret remark', subjectRemarks: { Maths: 'Secret' } } },
+      },
+      reportCardTemplates: [{ id: 'tpl-1' } as never],
+    };
+
+    const projected = buildProjectedStateJson({
+      state: fullState,
+      stateJson: JSON.stringify(fullState),
+      role: 'teacher',
+      teacherProfile: specialist,
+      slim: false,
+    });
+
+    assert.equal(projected.templatesOmitted, true);
+    const parsed = JSON.parse(projected.stateJson) as PersistedErpState;
+    assert.deepEqual(parsed.examMarksStore, {});
+    assert.deepEqual(parsed.examBreakdownsStore, {});
+    assert.deepEqual(parsed.examRemarksStore, {});
+    assert.equal(parsed.reportCardTemplates, undefined);
+    assert.equal(parsed.students.length, 1);
+    assert.deepEqual(parsed.students[0].marks, {});
+    assert.deepEqual(parsed.students[0].breakdowns, {});
+    assert.deepEqual(parsed.students[0].subjectRemarks, {});
+    assert.equal(parsed.students[0].customRemarks, '');
+    assert.equal(parsed.students[0].admissionNo, '');
+    assert.equal(parsed.students[0].dob, undefined);
+    assert.equal(parsed.students[0].fatherName, undefined);
+    assert.equal(parsed.students[0].coScholastic?.artEdIndicator, 'Creative');
+    assert.equal(parsed.students[0].coScholastic?.sports, 'Active');
+  });
 });
+
+

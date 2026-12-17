@@ -1,15 +1,51 @@
-@import url('https://fonts.googleapis.com/css2?family=Carlito:wght@400&family=JetBrains+Mono:wght@400;500;600;700&family=Montserrat:wght@700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Baumans&family=Carlito:wght@400;700&family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600;700&family=Montserrat:wght@700&family=Noto+Sans+Devanagari:wght@400;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 @import "tailwindcss";
 
+:root {
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --dur-button: 120ms;
+  --dur-hover: 150ms;
+  --dur-menu: 135ms;
+  --dur-page: 170ms;
+  --dur-modal: 175ms;
+}
+
 @layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   body {
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     color: #0f172a;
-    background-color: #f8fafc;
+    background-color: #f6f7f9;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     line-height: 1.5;
+    overflow-x: clip;
+  }
+
+  /* Subtle, consistent button micro-interactions (120ms, no bounce or exaggerated scaling) */
+  button:not(:disabled) {
+    transition-property: color, background-color, border-color, opacity, box-shadow, transform;
+    transition-duration: var(--dur-button);
+    transition-timing-function: var(--ease-out-quart);
+  }
+
+  button:not(:disabled):active:not([role="switch"]):not([data-no-press]) {
+    transform: translate3d(0, 0.5px, 0) scale(0.985);
+  }
+
+  /* Smooth form & input focus transitions (140ms) */
+  input:not(.excel-cell-input),
+  textarea,
+  select {
+    transition: border-color 140ms var(--ease-out-quart),
+                box-shadow 140ms var(--ease-out-quart),
+                background-color 140ms var(--ease-out-quart);
   }
 }
 
@@ -21,6 +57,138 @@
 
 .font-body {
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.font-editorial {
+  font-family: 'Fraunces', Georgia, 'Times New Roman', serif;
+  font-optical-sizing: auto;
+}
+
+/* ============================================================================
+   ANIMATION DESIGN SYSTEM (GPU-friendly transform & opacity only, 120-200ms)
+   ============================================================================ */
+
+/* Page-to-page navigation transition: 170ms fade (opacity-only so fixed modals stay centered to the viewport) */
+@keyframes erpViewEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Dropdown & popover menu transition: 135ms fade + subtle scale */
+@keyframes erpMenuEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Modal dialog transition: 175ms fade + subtle 6px lift & scale */
+@keyframes erpModalEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Modal backdrop scrim fade: 150ms */
+@keyframes erpBackdropEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.erp-view-enter {
+  animation: erpViewEnter var(--dur-page) var(--ease-out-expo);
+}
+
+.erp-menu-enter {
+  animation: erpMenuEnter var(--dur-menu) var(--ease-out-expo) both;
+  transform-origin: top right;
+  will-change: transform, opacity;
+}
+
+.erp-modal-enter {
+  animation: erpModalEnter var(--dur-modal) var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.erp-backdrop-enter {
+  animation: erpBackdropEnter var(--dur-hover) ease-out both;
+}
+
+/* Automatic GPU-composited fallback for components using animate-in utility classes */
+.animate-in.fade-in:not(.zoom-in-95) {
+  animation: erpBackdropEnter var(--dur-hover) ease-out both;
+}
+
+.animate-in.zoom-in-95:not(.fade-in) {
+  animation: erpModalEnter var(--dur-modal) var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.animate-in.fade-in.zoom-in-95 {
+  animation: erpMenuEnter var(--dur-menu) var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+/* Interactive card hover elevation (150ms, subtle border + shadow without zoom) */
+.erp-card-interactive {
+  transition: border-color var(--dur-hover) var(--ease-out-quart),
+              box-shadow var(--dur-hover) var(--ease-out-quart),
+              transform var(--dur-hover) var(--ease-out-quart);
+}
+
+.erp-card-interactive:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.08), 0 2px 6px -2px rgba(15, 23, 42, 0.04);
+}
+
+/* High-density virtualized rendering boost for long template grids & tables */
+.erp-content-auto-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 260px 368px;
+}
+
+.excel-grid-container {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+/* Accessibility: strictly respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  .erp-view-enter,
+  .erp-menu-enter,
+  .erp-modal-enter,
+  .erp-backdrop-enter {
+    animation: none !important;
+    transform: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 .tabular-nums {
@@ -50,27 +218,81 @@
   font-synthesis: none;
 }
 
-/* Exact Calibri font subset extracted from reference report card PDF header */
+/* Exact Calibri Regular & Bold (native Office Calibri on Windows/Mac, metric-identical Carlito everywhere else) */
 @font-face {
   font-family: 'Calibri';
   src: local('Calibri'),
-       url('/fonts/calibri-subset.ttf') format('truetype');
+       local('Calibri Regular'),
+       url('/fonts/carlito-regular.ttf') format('truetype');
   font-weight: 400;
   font-style: normal;
   font-display: block;
 }
 
-/* Exact Aptos font extracted from reference report card PDF with full ASCII glyph coverage */
+@font-face {
+  font-family: 'Calibri';
+  src: local('Calibri Bold'),
+       local('Calibri-Bold'),
+       url('/fonts/carlito-bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: block;
+}
+
+/* Exact Aptos Regular & Bold (native Office Aptos on Windows/Mac, metric-exact Carlito Regular/Bold everywhere else) */
 @font-face {
   font-family: 'Aptos';
   src: local('Aptos'),
        local('Aptos Regular'),
        local('Aptos Display'),
-       url('/fonts/aptos-complete.ttf') format('truetype'),
-       url('/fonts/aptos-subset.ttf') format('truetype');
-  font-weight: 100 900;
+       url('/fonts/aptos-complete.ttf') format('truetype');
+  font-weight: 400;
   font-style: normal;
   font-display: block;
+}
+
+@font-face {
+  font-family: 'Aptos';
+  src: local('Aptos Bold'),
+       local('Aptos-Bold'),
+       local('Aptos Display Bold'),
+       url('/fonts/carlito-bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: block;
+}
+
+/* Exact Baumans Regular font for official SA Report Book headings */
+@font-face {
+  font-family: 'Baumans';
+  src: url('/fonts/baumans-regular.ttf') format('truetype'),
+       local('Baumans'),
+       local('Baumans Regular');
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
+.font-baumans {
+  font-family: 'Baumans', 'Plus Jakarta Sans', sans-serif !important;
+  font-weight: 400 !important;
+  font-synthesis: none;
+}
+
+.font-sa-aptos {
+  font-family: 'Aptos', 'Carlito', 'Calibri', 'Noto Sans Devanagari', 'Segoe UI', -apple-system, sans-serif !important;
+  font-synthesis: none;
+}
+
+.font-sa-aptos .sa-bold,
+.font-sa-aptos strong,
+.font-sa-aptos th {
+  font-weight: 700;
+}
+
+.font-sa-calibri {
+  font-family: 'Calibri', 'Carlito', 'Noto Sans Devanagari', 'Segoe UI', -apple-system, sans-serif !important;
+  font-synthesis: none;
 }
 
 .font-aptos {
@@ -90,14 +312,15 @@
   word-spacing: 1.5px;
 }
 
-/* Print specific styles for exact A4 portrait (210mm x 297mm) */
+/* Print specific styles for exact A4 portrait (210mm x 297mm) & landscape (297mm x 210mm) */
 @media print {
   @page {
     size: A4 portrait;
     margin: 0;
   }
   html, body {
-    width: 210mm;
+    width: auto;
+    height: auto;
     margin: 0 !important;
     padding: 0 !important;
     background: #ffffff !important;
@@ -107,7 +330,8 @@
   body * {
     visibility: hidden;
   }
-  .printable-report-card, .printable-report-card * {
+  .printable-report-card, .printable-report-card *,
+  .printable-batch-stream, .printable-batch-stream * {
     visibility: visible;
   }
   .printable-report-card {
@@ -122,6 +346,30 @@
     transform: none !important;
     box-shadow: none !important;
   }
+  .printable-batch-stream {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  .printable-report-card-item {
+    position: static !important;
+    width: 210mm !important;
+    max-width: 210mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 0 !important;
+    transform: none !important;
+    box-shadow: none !important;
+  }
+  .printable-report-card-landscape {
+    width: 297mm !important;
+    max-width: 297mm !important;
+  }
   .a4-report-card-sheet {
     width: 210mm !important;
     height: 297mm !important;
@@ -135,13 +383,106 @@
     page-break-after: always;
     break-after: page;
   }
+  .a4-report-card-sheet-landscape {
+    width: 297mm !important;
+    height: 210mm !important;
+    min-height: 210mm !important;
+    max-height: 210mm !important;
+  }
   .a4-report-card-sheet:last-child {
     page-break-after: auto;
     break-after: auto;
   }
+  .print-reset-transform {
+    transform: none !important;
+  }
+  .responsive-a4-stage,
+  .responsive-a4-scale-box,
+  .responsive-a4-scale-box > div {
+    width: auto !important;
+    height: auto !important;
+    transform: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+  }
   .no-print {
     display: none !important;
   }
+}
+
+/* Official Report Card crisp uniform 2-lined MS Word-style table borders */
+.rc-word-double-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 2px;
+  border: 1px solid #000000;
+  background-color: #ffffff;
+  box-sizing: border-box;
+}
+
+.rc-word-double-table th,
+.rc-word-double-table td {
+  border: 1px solid #000000;
+  background-color: #ffffff;
+}
+
+.rc-word-double-table thead th {
+  background-color: #f8fafc;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+/* Official SA Report Book crisp single 1px solid black borders & exact #BFBFBF shaded bars */
+.rc-sa-table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1px solid #000000;
+  background-color: #ffffff;
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.rc-sa-table th,
+.rc-sa-table td {
+  border: 1px solid #000000;
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.rc-sa-section-bar {
+  background-color: #BFBFBF !important;
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
+
+/* Canva / Figma studio artboard matboard dot grid */
+.studio-dot-grid {
+  background-color: #f3f5f8;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.34) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+.studio-login-canvas {
+  background-color: #f6f7f9;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.28) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* Custom scrollbar for spreadsheet view */
@@ -232,4 +573,791 @@ select option:active {
   background-color: #eef2ff !important;
   color: #312e81 !important;
 }
+
+/* =========================================================
+   MS Word + Canva Pro Studio: TipTap / ProseMirror Styling
+   ========================================================= */
+.studio-richtext-scope strong,
+.studio-richtext-scope b,
+.ProseMirror strong,
+.ProseMirror b {
+  font-weight: 700 !important;
+  -webkit-text-stroke: 0 !important;
+}
+
+.studio-richtext-scope .ProseMirror {
+  outline: none;
+  min-height: 1.2em;
+}
+
+.studio-richtext-scope .ProseMirror p,
+.studio-richtext-scope p {
+  margin: 0;
+}
+
+.studio-richtext-scope .ProseMirror ul,
+.studio-richtext-scope ul {
+  list-style-type: disc;
+  padding-left: 1.25rem;
+  margin: 0.15rem 0;
+}
+
+.studio-richtext-scope .ProseMirror ol,
+.studio-richtext-scope ol {
+  list-style-type: decimal;
+  padding-left: 1.35rem;
+  margin: 0.15rem 0;
+}
+
+.studio-richtext-scope .ProseMirror ul[data-type="taskList"],
+.studio-richtext-scope ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.studio-richtext-scope ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  margin: 0.1rem 0;
+}
+
+.studio-richtext-scope ul[data-type="taskList"] li > label {
+  flex: 0 0 auto;
+  margin-top: 0.15rem;
+  user-select: none;
+}
+
+.studio-richtext-scope ul[data-type="taskList"] li > label input[type="checkbox"] {
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+
+.studio-richtext-scope ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+
+.studio-richtext-scope mark {
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.studio-richtext-scope sub {
+  font-size: 0.72em;
+  vertical-align: sub;
+}
+
+.studio-richtext-scope sup {
+  font-size: 0.72em;
+  vertical-align: super;
+}
+
+/* ============================================================================
+   CONTINUOUS MICROSOFT WORD / GOOGLE DOCS FREE-TYPING CANVAS (.word-continuous-editor)
+   ============================================================================ */
+.word-continuous-editor,
+.word-continuous-editor * {
+  word-spacing: normal !important;
+  -webkit-text-stroke: 0 !important;
+  font-synthesis: weight style !important;
+}
+
+.word-continuous-editor strong,
+.word-continuous-editor b,
+.word-continuous-editor th,
+.word-continuous-editor .font-bold {
+  font-weight: 700 !important;
+  -webkit-text-stroke: 0 !important;
+  font-synthesis: weight style !important;
+}
+
+.word-continuous-editor .font-semibold {
+  font-weight: 600 !important;
+  -webkit-text-stroke: 0 !important;
+}
+
+.word-continuous-editor .ProseMirror {
+  position: relative;
+  isolation: isolate;
+  outline: none;
+  min-height: 760px;
+  font-size: inherit;
+  line-height: 1.58;
+  color: #111827;
+  cursor: text;
+  caret-color: #185abd;
+}
+
+.word-continuous-editor .ProseMirror::after {
+  content: '';
+  display: table;
+  clear: both;
+}
+
+.word-continuous-editor .ProseMirror > * + * {
+  margin-top: 0.48em;
+}
+
+.word-continuous-editor .ProseMirror p {
+  margin: 0.25em 0;
+  overflow: visible;
+}
+
+.word-continuous-editor .ProseMirror > p {
+  text-indent: var(--word-first-line-indent, 0mm);
+}
+
+.word-continuous-editor .ProseMirror td:focus-within,
+.word-continuous-editor .ProseMirror th:focus-within {
+  box-shadow: inset 0 0 0 1.5px rgba(24, 90, 189, 0.35);
+}
+
+.word-continuous-editor .ProseMirror h1 {
+  font-size: 1.85em;
+  font-weight: 700;
+  color: #1e3a8a;
+  line-height: 1.25;
+  margin: 0.55em 0 0.25em;
+}
+
+.word-continuous-editor .ProseMirror h2 {
+  font-size: 1.45em;
+  font-weight: 700;
+  color: #185abd;
+  line-height: 1.3;
+  margin: 0.5em 0 0.2em;
+}
+
+.word-continuous-editor .ProseMirror h3 {
+  font-size: 1.2em;
+  font-weight: 600;
+  color: #1e293b;
+  line-height: 1.35;
+  margin: 0.45em 0 0.15em;
+}
+
+.word-continuous-editor .ProseMirror h4,
+.word-continuous-editor .ProseMirror h5,
+.word-continuous-editor .ProseMirror h6 {
+  font-size: 1.05em;
+  font-weight: 600;
+  color: #334155;
+  margin: 0.35em 0 0.15em;
+}
+
+.word-continuous-editor .ProseMirror blockquote {
+  border-left: 3px solid #185abd;
+  padding-left: 0.85rem;
+  margin: 0.6em 0;
+  color: #475569;
+  font-style: italic;
+  background: #f8fafc;
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
+}
+
+.word-continuous-editor .ProseMirror a {
+  color: #185abd;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.word-continuous-editor .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.word-continuous-editor .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+}
+
+.word-continuous-editor .ProseMirror ul[data-type="taskList"],
+.word-continuous-editor ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.word-continuous-editor ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  margin: 0.18rem 0;
+}
+
+.word-continuous-editor ul[data-type="taskList"] li > label {
+  flex: 0 0 auto;
+  margin-top: 0.2rem;
+  user-select: none;
+}
+
+.word-continuous-editor ul[data-type="taskList"] li > label input[type="checkbox"] {
+  accent-color: #0f172a;
+  cursor: pointer;
+}
+
+.word-continuous-editor ul[data-type="taskList"] li[data-checked="true"] > div {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.word-continuous-editor mark {
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.word-continuous-editor sub {
+  font-size: 0.72em;
+  vertical-align: sub;
+}
+
+.word-continuous-editor sup {
+  font-size: 0.72em;
+  vertical-align: super;
+}
+
+.word-continuous-editor .ProseMirror hr {
+  border: none;
+  border-top: 1.5px solid #cbd5e1;
+  margin: 0.85em 0;
+}
+
+.word-continuous-editor .ProseMirror hr[data-word-page-break="true"] {
+  border: none;
+  border-top: 1.5px dashed #94a3b8;
+  margin: 1.75em 0;
+  position: relative;
+  height: 0;
+  overflow: visible;
+  break-after: page;
+  page-break-after: always;
+}
+
+.word-continuous-editor .ProseMirror hr[data-word-page-break="true"]::after {
+  content: 'Page Break';
+  position: absolute;
+  left: 50%;
+  top: -9px;
+  transform: translateX(-50%);
+  background: #ffffff;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+}
+
+@media print {
+  .word-continuous-editor .ProseMirror hr[data-word-page-break="true"] {
+    visibility: hidden;
+    margin: 0;
+  }
+  .word-continuous-editor .ProseMirror hr[data-word-page-break="true"]::after {
+    display: none;
+  }
+}
+
+/* Word Tables inside Continuous Editor */
+.word-continuous-editor .ProseMirror .word-table-wrapper,
+.word-continuous-editor .ProseMirror .tableWrapper {
+  position: relative;
+  margin: 0.75em 0;
+  overflow: visible;
+  max-width: none;
+  box-sizing: border-box;
+}
+
+.word-continuous-editor .ProseMirror table,
+.word-continuous-editor table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  margin: 0;
+  overflow: visible;
+  background-color: #ffffff;
+}
+
+.word-continuous-editor .ProseMirror > table,
+.word-continuous-editor > table {
+  margin: 0.75em 0;
+}
+
+.word-continuous-editor .ProseMirror td,
+.word-continuous-editor .ProseMirror th,
+.word-continuous-editor td,
+.word-continuous-editor th {
+  border: 1px solid #475569;
+  padding: var(--word-cell-pad-y, 6px) 9px;
+  vertical-align: top;
+  min-width: 36px;
+  position: relative;
+  box-sizing: border-box;
+  word-break: break-word;
+  transition: background-color 110ms ease;
+}
+
+.word-continuous-editor .ProseMirror th,
+.word-continuous-editor th {
+  background-color: #eff6fc;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.word-continuous-editor table[data-striped="true"] tbody tr:nth-child(even) td {
+  background-color: #f8fafc;
+}
+
+.word-continuous-editor table[data-table-align="center"] {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.word-continuous-editor table[data-table-align="right"] {
+  margin-left: auto;
+  margin-right: 0;
+}
+
+.word-continuous-editor .ProseMirror td p,
+.word-continuous-editor .ProseMirror th p {
+  margin: 0;
+}
+
+.word-continuous-editor .ProseMirror .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(24, 90, 189, 0.14);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.word-continuous-editor .ProseMirror .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background-color: #185abd;
+  box-shadow: 0 0 0 2px rgba(24, 90, 189, 0.18);
+  pointer-events: none;
+  z-index: 25;
+}
+
+.word-continuous-editor .ProseMirror.resize-cursor {
+  cursor: col-resize;
+}
+
+/* Microsoft Word Table Interactive Side, Bottom & Corner Resize Handles */
+.word-continuous-editor .word-table-chrome {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 22;
+}
+
+.word-continuous-editor .word-table-wrapper:hover,
+.word-continuous-editor .word-table-wrapper:focus-within,
+.word-continuous-editor .word-table-wrapper[data-table-resizing="true"] {
+  outline: 1.5px solid rgba(24, 90, 189, 0.35);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.word-continuous-editor .word-table-wrapper[data-table-resizing="true"] {
+  outline: 2px solid #185abd;
+}
+
+.word-continuous-editor .word-table-handle {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  touch-action: none;
+  z-index: 28;
+}
+
+.word-continuous-editor .word-table-wrapper:hover .word-table-handle,
+.word-continuous-editor .word-table-wrapper:focus-within .word-table-handle,
+.word-continuous-editor .word-table-wrapper[data-table-resizing="true"] .word-table-handle {
+  opacity: 1;
+}
+
+.word-continuous-editor .word-table-handle-e {
+  top: 8px;
+  bottom: 8px;
+  right: -11px;
+  width: 20px;
+  cursor: ew-resize;
+}
+
+.word-continuous-editor .word-table-handle-w {
+  top: 8px;
+  bottom: 8px;
+  left: -11px;
+  width: 20px;
+  cursor: ew-resize;
+}
+
+.word-continuous-editor .word-table-handle-s {
+  left: 24px;
+  right: 24px;
+  bottom: -11px;
+  height: 18px;
+  cursor: ns-resize;
+}
+
+.word-continuous-editor .word-table-handle-se {
+  right: -9px;
+  bottom: -9px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  z-index: 32;
+}
+
+.word-continuous-editor .word-table-handle-e .word-table-handle-grip,
+.word-continuous-editor .word-table-handle-w .word-table-handle-grip {
+  width: 5px;
+  height: 28px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #185abd;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.24);
+  transition: background-color 110ms ease, transform 110ms ease;
+}
+
+.word-continuous-editor .word-table-handle-s .word-table-handle-grip {
+  width: 28px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #185abd;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.24);
+  transition: background-color 110ms ease, transform 110ms ease;
+}
+
+.word-continuous-editor .word-table-handle-se .word-table-handle-grip {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 2px solid #185abd;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.26);
+  transition: background-color 110ms ease, transform 110ms ease;
+}
+
+.word-continuous-editor .word-table-handle:hover .word-table-handle-grip,
+.word-continuous-editor .word-table-wrapper[data-table-resizing="true"] .word-table-handle-grip {
+  background: #185abd;
+  transform: scale(1.12);
+}
+
+/* MS Word Top-Left 4-Arrow Table Selector Handle */
+.word-continuous-editor .word-table-select-handle {
+  position: absolute;
+  top: -11px;
+  left: -11px;
+  width: 19px;
+  height: 19px;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1.5px solid #94a3b8;
+  color: #334155;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  transition: opacity 120ms ease, background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+  z-index: 32;
+}
+
+.word-continuous-editor .word-table-wrapper:hover .word-table-select-handle,
+.word-continuous-editor .word-table-wrapper:focus-within .word-table-select-handle {
+  opacity: 1;
+}
+
+.word-continuous-editor .word-table-select-handle:hover {
+  background: #185abd;
+  border-color: #185abd;
+  color: #ffffff;
+}
+
+/* Quick +Row & +Column Hover Inserters */
+.word-continuous-editor .word-table-quick-add {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 0;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+  transition: opacity 120ms ease, background-color 110ms ease, color 110ms ease, border-color 110ms ease, transform 110ms ease;
+  z-index: 30;
+}
+
+.word-continuous-editor .word-table-wrapper:hover .word-table-quick-add,
+.word-continuous-editor .word-table-wrapper:focus-within .word-table-quick-add {
+  opacity: 0.92;
+}
+
+.word-continuous-editor .word-table-quick-add:hover {
+  opacity: 1;
+  background: #185abd;
+  border-color: #185abd;
+  color: #ffffff;
+  transform: scale(1.08);
+}
+
+.word-continuous-editor .word-table-quick-add-row {
+  left: 6px;
+  bottom: -10px;
+}
+
+.word-continuous-editor .word-table-quick-add-col {
+  right: -10px;
+  top: 6px;
+}
+
+/* Live Resize Measurement Pill HUD */
+.word-continuous-editor .word-resize-hud {
+  position: absolute;
+  top: -28px;
+  left: 50%;
+  transform: translateX(-50%);
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.94);
+  color: #ffffff;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
+  pointer-events: none;
+  z-index: 45;
+}
+
+/* Resizable & Draggable Images + 6-Mode Text Wrap inside Continuous Editor & Print/PDF */
+.word-continuous-editor [data-word-image-wrapper="true"] img,
+.word-continuous-editor img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 2px;
+}
+
+.word-continuous-editor img.ProseMirror-selectednode {
+  outline: 2px solid #185abd;
+  outline-offset: 1px;
+}
+
+/* Static / Print / Readonly HTML wrap rules */
+.word-continuous-editor img[data-wrap="square-left"],
+.word-continuous-editor img[data-align="left"]:not([data-wrap]) {
+  float: left;
+  margin: 0.25rem 1rem 0.5rem 0;
+}
+
+.word-continuous-editor img[data-wrap="square-right"],
+.word-continuous-editor img[data-align="right"]:not([data-wrap]) {
+  float: right;
+  margin: 0.25rem 0 0.5rem 1rem;
+}
+
+.word-continuous-editor img[data-wrap="top-bottom"],
+.word-continuous-editor img[data-align="center"]:not([data-wrap]) {
+  display: block;
+  clear: both;
+  margin: 0.65rem auto;
+}
+
+.word-continuous-editor img[data-wrap="behind-text"] {
+  position: absolute;
+  z-index: -1;
+}
+
+.word-continuous-editor img[data-wrap="in-front-of-text"] {
+  position: absolute;
+  z-index: 25;
+}
+
+/* Interactive NodeView: outer wrapper owns float/absolute positioning, inner <img> stays clean */
+.word-continuous-editor [data-word-image-wrapper="true"] img[data-wrap],
+.word-continuous-editor [data-word-image-wrapper="true"] img[data-align] {
+  float: none;
+  margin: 0;
+}
+
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="in-front-of-text"] img,
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="square-left"] img,
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="square-right"] img,
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="top-bottom"] img,
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="inline"] img {
+  position: static;
+}
+
+.word-continuous-editor [data-word-image-wrapper="true"][data-wrap="behind-text"] img {
+  position: relative;
+  z-index: -1;
+}
+
+@media print {
+  .word-continuous-editor .word-table-chrome,
+  .word-continuous-editor [data-editor-chrome="true"] {
+    display: none !important;
+  }
+  .word-continuous-editor .word-table-wrapper {
+    outline: none !important;
+  }
+}
+
+/* Word Table Border Styles (single | soft-grid | modern-horizontal | header-accent | outer-frame | double | dashed | none) */
+.word-continuous-editor table td,
+.word-continuous-editor table th {
+  font-variant-numeric: tabular-nums;
+}
+
+.word-continuous-editor table[data-border-style="soft-grid"] td,
+.word-continuous-editor table[data-border-style="soft-grid"] th {
+  border: 1px solid #cbd5e1;
+}
+
+.word-continuous-editor table[data-border-style="modern-horizontal"] {
+  border-collapse: collapse;
+}
+.word-continuous-editor table[data-border-style="modern-horizontal"] td,
+.word-continuous-editor table[data-border-style="modern-horizontal"] th {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid #cbd5e1;
+}
+.word-continuous-editor table[data-border-style="modern-horizontal"] tr:first-child th,
+.word-continuous-editor table[data-border-style="modern-horizontal"] tr:first-child td {
+  border-top: 1px solid #cbd5e1;
+}
+
+.word-continuous-editor table[data-border-style="header-accent"] {
+  border-collapse: collapse;
+}
+.word-continuous-editor table[data-border-style="header-accent"] td,
+.word-continuous-editor table[data-border-style="header-accent"] th {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid #e2e8f0;
+}
+.word-continuous-editor table[data-border-style="header-accent"] tr:first-child th,
+.word-continuous-editor table[data-border-style="header-accent"] tr:first-child td {
+  border-bottom: 2px solid #3730a3;
+}
+
+.word-continuous-editor table[data-border-style="outer-frame"] {
+  border: 1px solid #94a3b8;
+}
+.word-continuous-editor table[data-border-style="outer-frame"] td,
+.word-continuous-editor table[data-border-style="outer-frame"] th {
+  border: none;
+}
+
+.word-continuous-editor table[data-border-style="double"] {
+  border-collapse: separate;
+  border-spacing: 2px;
+  border: 1.5px solid #0f172a;
+}
+.word-continuous-editor table[data-border-style="double"] td,
+.word-continuous-editor table[data-border-style="double"] th {
+  border: 1px solid #0f172a;
+}
+
+.word-continuous-editor table[data-border-style="dashed"] td,
+.word-continuous-editor table[data-border-style="dashed"] th {
+  border: 1px dashed #475569;
+}
+
+.word-continuous-editor .ProseMirror table[data-border-style="none"] td,
+.word-continuous-editor .ProseMirror table[data-border-style="none"] th {
+  border: 1px dashed #cbd5e1;
+}
+.word-continuous-editor table[data-border-style="none"] td,
+.word-continuous-editor table[data-border-style="none"] th {
+  border-color: transparent;
+}
+@media print {
+  .word-continuous-editor .ProseMirror table[data-border-style="none"] td,
+  .word-continuous-editor .ProseMirror table[data-border-style="none"] th {
+    border-color: transparent !important;
+  }
+  .word-continuous-editor table thead {
+    display: table-header-group;
+  }
+  .word-continuous-editor table tr {
+    break-inside: avoid;
+  }
+}
+
+/* Image Rotation, Crop Frame Presets, & Drop Shadows */
+.word-continuous-editor img[data-rotate="90"] {
+  transform: rotate(90deg);
+}
+.word-continuous-editor img[data-rotate="180"] {
+  transform: rotate(180deg);
+}
+.word-continuous-editor img[data-rotate="270"] {
+  transform: rotate(270deg);
+}
+
+.word-continuous-editor img[data-crop="square"] {
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+}
+.word-continuous-editor img[data-crop="landscape"] {
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+}
+.word-continuous-editor img[data-crop="portrait"] {
+  aspect-ratio: 3 / 4;
+  object-fit: cover;
+}
+.word-continuous-editor img[data-crop="circle"] {
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 9999px;
+}
+
+.word-continuous-editor img[data-shadow="soft"] {
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+}
+.word-continuous-editor img[data-shadow="medium"] {
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28);
+}
+.word-continuous-editor img[data-shadow="frame"] {
+  padding: 4px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+}
+
+
 

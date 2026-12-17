@@ -1,9 +1,11 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resetSchoolDbSingletonForTests } from './db';
 import {
   authenticateUserCredentials,
+  authenticateUserCredentialsAsync,
   checkLoginRateLimit,
   clearLoginFailures,
   createSessionToken,
@@ -13,10 +15,13 @@ import {
   extractBearerToken,
   getConfiguredAdminPassword,
   getConfiguredTeacherPassword,
+  getStoredTeacherAccountsForBackup,
   getTeacherProfileByUsername,
   listTeacherUsers,
   recordLoginFailure,
+  REMEMBER_ME_SESSION_TTL_SECONDS,
   resetAllLoginRateLimits,
+  restoreTeacherAccountsFromBackup,
   shouldApplyCloudTeachersOnLogin,
   shouldRestoreTeachersFromCloud,
   syncTeacherMappingsOnClassDelete,
@@ -33,6 +38,22 @@ import {
   verifyStateHmac,
 } from './erp-security';
 import { PersistedErpState } from './erp-persistence';
+
+const originalSqlitePath = process.env.SQLITE_DB_PATH;
+
+before(() => {
+  process.env.SQLITE_DB_PATH = ':memory:';
+  resetSchoolDbSingletonForTests();
+});
+
+after(() => {
+  if (originalSqlitePath === undefined) {
+    delete process.env.SQLITE_DB_PATH;
+  } else {
+    process.env.SQLITE_DB_PATH = originalSqlitePath;
+  }
+  resetSchoolDbSingletonForTests();
+});
 
 test('configured passwords default to sva0pass for admin and sva#2026 for pratham', () => {
   assert.equal(getConfiguredAdminPassword({}), 'sva0pass');
@@ -368,6 +389,7 @@ test('upsertTeacherUser, deleteTeacherUser, and Admin class/subject rename/delet
   const usersFile = path.join(process.cwd(), '.data', 'erp-users.json');
   const hadBackup = fs.existsSync(usersFile);
   const backupContent = hadBackup ? fs.readFileSync(usersFile, 'utf8') : null;
+  const backupTeachers = getStoredTeacherAccountsForBackup();
 
   try {
     const created = upsertTeacherUser({
@@ -405,6 +427,7 @@ test('upsertTeacherUser, deleteTeacherUser, and Admin class/subject rename/delet
     assert.equal(removed.ok, true);
     assert.equal(getTeacherProfileByUsername('tempteacher_unit'), null);
   } finally {
+    restoreTeacherAccountsFromBackup(backupTeachers);
     if (hadBackup && backupContent !== null) {
       fs.writeFileSync(usersFile, backupContent, 'utf8');
     } else if (fs.existsSync(usersFile)) {
@@ -420,6 +443,7 @@ test('sanitizeAndValidateErpState preserves server SA-1 marks when teacher saves
     updatedAt: 1000,
     selectedClass: 'Diamond',
     selectedExam: 'SA-1',
+    liveExamId: 'PT-1',
     classes: [
       { id: 'c1', section: 'Sparkle', grade: '6' },
       { id: 'c2', section: 'Diamond', grade: '9' },
@@ -692,6 +716,7 @@ test('newly created user authenticates immediately with exact, @username, or whi
   const usersFile = path.join(process.cwd(), '.data', 'erp-users.json');
   const hadBackup = fs.existsSync(usersFile);
   const backupContent = hadBackup ? fs.readFileSync(usersFile, 'utf8') : null;
+  const backupTeachers = getStoredTeacherAccountsForBackup();
 
   try {
     const created = upsertTeacherUser({
@@ -738,11 +763,12 @@ test('newly created user authenticates immediately with exact, @username, or whi
         },
       ],
     };
-    const localStored = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
+    const localStored = getStoredTeacherAccountsForBackup();
     assert.equal(shouldApplyCloudTeachersOnLogin(localStored, staleCloud, true), false);
     // Cold container without local users file SHOULD apply cloud backup
     assert.equal(shouldApplyCloudTeachersOnLogin(localStored, staleCloud, false), true);
   } finally {
+    restoreTeacherAccountsFromBackup(backupTeachers);
     if (hadBackup && backupContent !== null) {
       fs.writeFileSync(usersFile, backupContent, 'utf8');
     } else if (fs.existsSync(usersFile)) {
@@ -755,6 +781,7 @@ test('deleting pratham stays deleted when another teacher exists and updating pr
   const usersFile = path.join(process.cwd(), '.data', 'erp-users.json');
   const hadBackup = fs.existsSync(usersFile);
   const backupContent = hadBackup ? fs.readFileSync(usersFile, 'utf8') : null;
+  const backupTeachers = getStoredTeacherAccountsForBackup();
 
   try {
     // 1. Update pratham password -> old default sva#2026 must no longer authenticate
@@ -807,12 +834,60 @@ test('deleting pratham stays deleted when another teacher exists and updating pr
     const delLast = deleteTeacherUser('second_teacher_unit');
     assert.equal(delLast.ok, false);
   } finally {
+    restoreTeacherAccountsFromBackup(backupTeachers);
     if (hadBackup && backupContent !== null) {
       fs.writeFileSync(usersFile, backupContent, 'utf8');
     } else if (fs.existsSync(usersFile)) {
       fs.unlinkSync(usersFile);
     }
   }
+});
+
+test('authenticateUserCredentialsAsync verifies admin and teacher credentials asynchronously without blocking', async () => {
+  const adminRes = await authenticateUserCredentialsAsync('admin', DEFAULT_ADMIN_PASSWORD, {});
+  assert.equal(adminRes.authenticated, true);
+  assert.equal(adminRes.role, 'admin');
+  assert.equal(adminRes.username, 'admin');
+
+  const teacherRes = await authenticateUserCredentialsAsync('pratham', DEFAULT_TEACHER_PASSWORD, {});
+  assert.equal(teacherRes.authenticated, true);
+  assert.equal(teacherRes.role, 'teacher');
+  assert.equal(teacherRes.username, 'pratham');
+
+  const badAdmin = await authenticateUserCredentialsAsync('admin', 'wrong-pass', {});
+  assert.equal(badAdmin.authenticated, false);
+
+  const badTeacher = await authenticateUserCredentialsAsync('pratham', DEFAULT_ADMIN_PASSWORD, {});
+  assert.equal(badTeacher.authenticated, false);
+});
+
+test('createSessionToken & verifySessionToken support 30-day persistent rememberMe sessions', () => {
+  const nowMs = 1_700_000_000_000;
+  const rememberToken = createSessionToken({
+    username: 'admin',
+    role: 'admin',
+    rememberMe: true,
+    nowMs,
+  });
+  const parsedRemember = verifySessionToken(rememberToken, { nowMs });
+  assert.ok(parsedRemember);
+  assert.equal(parsedRemember.rm, true);
+  assert.equal(parsedRemember.exp - parsedRemember.iat, REMEMBER_ME_SESSION_TTL_SECONDS);
+
+  // Still valid after 20 days
+  const after20DaysMs = nowMs + 20 * 24 * 60 * 60 * 1000;
+  assert.ok(verifySessionToken(rememberToken, { nowMs: after20DaysMs }));
+
+  const standardToken = createSessionToken({
+    username: 'admin',
+    role: 'admin',
+    rememberMe: false,
+    nowMs,
+  });
+  const parsedStandard = verifySessionToken(standardToken, { nowMs });
+  assert.ok(parsedStandard);
+  assert.equal(parsedStandard.rm, undefined);
+  assert.equal(parsedStandard.exp - parsedStandard.iat, 60 * 60 * 8);
 });
 
 

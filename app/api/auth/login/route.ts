@@ -1,44 +1,59 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 import {
   ADMIN_SESSION_COOKIE_NAME,
   ADMIN_SESSION_TTL_SECONDS,
-  authenticateUserCredentials,
+  authenticateUserCredentialsAsync,
   checkLoginRateLimit,
   clearLoginFailures,
   createSessionToken,
-  getStoredTeacherAccountsForBackup,
-  hasLocalUsersFile,
+  REMEMBER_ME_SESSION_TTL_SECONDS,
   recordLoginFailure,
-  restoreTeacherAccountsFromBackup,
-  shouldApplyCloudTeachersOnLogin,
 } from '@/lib/auth';
-import { getRequestClientKey, isHttpsRequest } from '@/lib/auth-server';
-import { pullCloudBackupFromGoogleSheet } from '@/lib/sheets-cloud-store';
+import { getMaskedRequestSource, getRequestClientKey, isHttpsRequest } from '@/lib/auth-server';
+import { getSchoolDb } from '@/lib/db';
+import { buildProjectedStateJson } from '@/lib/erp-state-projection';
+import { readServerStateWithJson } from '@/lib/server-erp-store';
 
 export const dynamic = 'force-dynamic';
 
-const DATA_DIR = path.join(process.cwd(), '.data');
-const STATE_FILE = path.join(DATA_DIR, 'erp-state.json');
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store, private',
+};
 
 export async function POST(req: NextRequest) {
   try {
     const clientKey = getRequestClientKey(req);
+    const maskedSource = getMaskedRequestSource(req);
     const body = await req.json().catch(() => null);
     const username = typeof body?.username === 'string' ? body.username.trim() : '';
     const password = typeof body?.password === 'string' ? body.password : '';
+    const rememberMe = body?.rememberMe !== false;
 
     if (!password) {
       return NextResponse.json(
         { authenticated: false, error: 'Please enter your username and password.' },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
+    const safeActorName = username.slice(0, 64) || 'unknown';
     const rateLimitKey = `${clientKey}::${username.toLowerCase().replace(/^@+/, '') || 'unknown'}`;
     const rateCheck = checkLoginRateLimit(rateLimitKey);
     if (!rateCheck.allowed) {
+      try {
+        getSchoolDb().appendAuditLog({
+          actor: safeActorName,
+          role: 'anonymous',
+          action: 'auth.rate_limited',
+          entityType: 'session',
+          entityId: safeActorName,
+          summary: `Blocked rate-limited sign-in attempt for "${safeActorName}"`,
+          source: maskedSource,
+          createdAt: Date.now(),
+        });
+      } catch {
+        // Non-blocking audit log
+      }
       return NextResponse.json(
         {
           authenticated: false,
@@ -48,30 +63,34 @@ export async function POST(req: NextRequest) {
         },
         {
           status: 429,
-          headers: { 'Retry-After': String(rateCheck.retryAfterSeconds) },
+          headers: {
+            ...NO_STORE_HEADERS,
+            'Retry-After': String(rateCheck.retryAfterSeconds),
+          },
         }
       );
     }
 
-    let authResult = authenticateUserCredentials(username, password);
-    if (!authResult.authenticated && username.toLowerCase() !== 'admin') {
-      const localUsersExist = hasLocalUsersFile();
-      const cloud = await pullCloudBackupFromGoogleSheet({
-        force: !localUsersExist,
-        timeoutMs: 3500,
-      });
-      if (
-        cloud?.teachers &&
-        cloud.teachers.length > 0 &&
-        shouldApplyCloudTeachersOnLogin(getStoredTeacherAccountsForBackup(), cloud)
-      ) {
-        restoreTeacherAccountsFromBackup(cloud.teachers);
-        authResult = authenticateUserCredentials(username, password);
-      }
-    }
+    const authResult = await authenticateUserCredentialsAsync(username, password);
 
     if (!authResult.authenticated || !authResult.role || !authResult.username) {
       const failure = recordLoginFailure(rateLimitKey);
+      try {
+        getSchoolDb().appendAuditLog({
+          actor: safeActorName,
+          role: 'anonymous',
+          action: failure.locked ? 'auth.rate_limited' : 'auth.failed',
+          entityType: 'session',
+          entityId: safeActorName,
+          summary: failure.locked
+            ? `Failed sign-in locked account "${safeActorName}" temporarily`
+            : `Failed sign-in attempt for "${safeActorName}"`,
+          source: maskedSource,
+          createdAt: Date.now(),
+        });
+      } catch {
+        // Non-blocking audit log
+      }
       if (failure.locked) {
         return NextResponse.json(
           {
@@ -80,39 +99,85 @@ export async function POST(req: NextRequest) {
           },
           {
             status: 429,
-            headers: { 'Retry-After': String(failure.retryAfterSeconds) },
+            headers: {
+              ...NO_STORE_HEADERS,
+              'Retry-After': String(failure.retryAfterSeconds),
+            },
           }
         );
       }
       return NextResponse.json(
         { authenticated: false, error: 'Invalid username or password.' },
-        { status: 401 }
+        { status: 401, headers: NO_STORE_HEADERS }
       );
     }
 
     clearLoginFailures(rateLimitKey);
 
-    let initialErpState: any = null;
     try {
-      const raw = await readFile(STATE_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.initialized) {
-        initialErpState = parsed;
-      }
-    } catch {}
+      getSchoolDb().appendAuditLog({
+        actor: authResult.username,
+        role: authResult.role,
+        action: 'auth.login',
+        entityType: 'session',
+        entityId: authResult.username,
+        summary: `${authResult.username} (${authResult.role}) signed in`,
+        source: maskedSource,
+        createdAt: Date.now(),
+      });
+    } catch {
+      // Audit logging is non-blocking
+    }
 
+    const sessionTtlSeconds = rememberMe
+      ? REMEMBER_ME_SESSION_TTL_SECONDS
+      : ADMIN_SESSION_TTL_SECONDS;
     const token = createSessionToken({
       username: authResult.username,
       role: authResult.role,
+      rememberMe,
+      ttlSeconds: sessionTtlSeconds,
     });
-    const res = NextResponse.json({
-      authenticated: true,
-      username: authResult.username,
-      role: authResult.role,
-      teacherProfile: authResult.teacherProfile || null,
-      erpState: initialErpState,
-      token,
-    });
+
+    const includeState = req.nextUrl.searchParams.get('includeState') === '1';
+    let res: NextResponse;
+
+    if (includeState) {
+      const loaded = await readServerStateWithJson().catch(() => null);
+      const projectedStateJson = loaded
+        ? buildProjectedStateJson({
+            state: loaded.state,
+            stateJson: loaded.stateJson,
+            role: authResult.role,
+            teacherProfile: authResult.teacherProfile || null,
+            slim: true,
+          }).stateJson
+        : 'null';
+      const bodyStr = `{"authenticated":true,"username":${JSON.stringify(
+        authResult.username
+      )},"role":${JSON.stringify(authResult.role)},"teacherProfile":${JSON.stringify(
+        authResult.teacherProfile || null
+      )},"erpState":${projectedStateJson},"token":${JSON.stringify(token)}}`;
+      res = new NextResponse(bodyStr, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          ...NO_STORE_HEADERS,
+        },
+      });
+    } else {
+      res = NextResponse.json(
+        {
+          authenticated: true,
+          username: authResult.username,
+          role: authResult.role,
+          teacherProfile: authResult.teacherProfile || null,
+          token,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
     const https = isHttpsRequest(req);
 
     res.cookies.set({
@@ -121,15 +186,16 @@ export async function POST(req: NextRequest) {
       httpOnly: true,
       sameSite: https ? 'none' : 'lax',
       secure: https,
+      partitioned: https,
       path: '/',
-      maxAge: ADMIN_SESSION_TTL_SECONDS,
+      maxAge: sessionTtlSeconds,
     });
 
     return res;
   } catch {
     return NextResponse.json(
       { authenticated: false, error: 'Unable to sign in right now.' },
-      { status: 500 }
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

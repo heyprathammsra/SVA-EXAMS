@@ -1,3 +1,12 @@
+import {
+  ExamConfig,
+  SA_CO_SCHOLASTIC_INDICATOR_KEYS,
+  SaCoScholasticIndicatorKey,
+  isPtExam,
+} from './report-card-types';
+
+export type TeacherType = 'academic' | 'co_scholastic';
+
 export interface TeacherClassSubjectAssignment {
   section: string;
   subject: string;
@@ -7,12 +16,44 @@ export interface TeacherProfile {
   id: string;
   name: string;
   username: string;
+  teacherType?: TeacherType;
+  allowedCoScholasticKeys?: SaCoScholasticIndicatorKey[];
   assignedSubject: string;
   assignedClasses: string[];
   classTeacherOf: string | null; // null = "Not a Class Teacher"
   assignments: TeacherClassSubjectAssignment[];
   createdAt?: number;
   updatedAt?: number;
+}
+
+export const CO_SCHOLASTIC_SPECIALIST_SUBJECT_LABEL = 'Page 3 Co-Scholastic';
+
+const VALID_CO_SCHOLASTIC_KEY_SET = new Set<string>(SA_CO_SCHOLASTIC_INDICATOR_KEYS);
+
+export function sanitizeAllowedCoScholasticKeys(raw: unknown): SaCoScholasticIndicatorKey[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<SaCoScholasticIndicatorKey>();
+  const out: SaCoScholasticIndicatorKey[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (VALID_CO_SCHOLASTIC_KEY_SET.has(clean)) {
+      const key = clean as SaCoScholasticIndicatorKey;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(key);
+      }
+    }
+  }
+  return out;
+}
+
+export function getEffectiveTeacherType(profile?: TeacherProfile | null): TeacherType {
+  return profile?.teacherType === 'co_scholastic' ? 'co_scholastic' : 'academic';
+}
+
+export function isCoScholasticSpecialist(profile?: TeacherProfile | null): boolean {
+  return getEffectiveTeacherType(profile) === 'co_scholastic';
 }
 
 export const NOT_A_CLASS_TEACHER_VALUE = '__NOT_CLASS_TEACHER__';
@@ -83,6 +124,8 @@ export function normalizeTeacherProfile(
     id?: string;
     name: string;
     username: string;
+    teacherType?: TeacherType | string;
+    allowedCoScholasticKeys?: unknown;
     assignedSubject: string;
     assignedClasses?: string[];
     classTeacherOf?: string | null;
@@ -93,6 +136,26 @@ export function normalizeTeacherProfile(
 ): TeacherProfile {
   const cleanUsername = (input.username || '').trim().toLowerCase();
   const cleanName = (input.name || '').trim() || cleanUsername;
+  const teacherType: TeacherType =
+    input.teacherType === 'co_scholastic' ? 'co_scholastic' : 'academic';
+  const allowedCoScholasticKeys = sanitizeAllowedCoScholasticKeys(input.allowedCoScholasticKeys);
+
+  if (teacherType === 'co_scholastic') {
+    return {
+      id: input.id || `teacher-${cleanUsername}`,
+      name: cleanName,
+      username: cleanUsername,
+      teacherType: 'co_scholastic',
+      allowedCoScholasticKeys,
+      assignedSubject: (input.assignedSubject || '').trim() || CO_SCHOLASTIC_SPECIALIST_SUBJECT_LABEL,
+      assignedClasses: [],
+      classTeacherOf: null,
+      assignments: [],
+      createdAt: input.createdAt,
+      updatedAt: input.updatedAt,
+    };
+  }
+
   const cleanSubject = (input.assignedSubject || 'English').trim();
   const classTeacherOf = normalizeClassTeacherValue(input.classTeacherOf);
 
@@ -146,6 +209,8 @@ export function normalizeTeacherProfile(
     id: input.id || `teacher-${cleanUsername}`,
     name: cleanName,
     username: cleanUsername,
+    teacherType: 'academic',
+    allowedCoScholasticKeys: [],
     assignedSubject: cleanSubject,
     assignedClasses: derivedClasses,
     classTeacherOf,
@@ -160,7 +225,14 @@ export function isClassTeacherForSection(
   role: 'admin' | 'teacher',
   profile?: TeacherProfile | null
 ): boolean {
-  if (role !== 'teacher' || !profile || !profile.classTeacherOf || !section || section === 'all') {
+  if (
+    role !== 'teacher' ||
+    !profile ||
+    isCoScholasticSpecialist(profile) ||
+    !profile.classTeacherOf ||
+    !section ||
+    section === 'all'
+  ) {
     return false;
   }
   return sectionsMatch(profile.classTeacherOf, section);
@@ -209,6 +281,9 @@ export function getVisibleSectionsForUser(
   if (!profile) {
     return [];
   }
+  if (isCoScholasticSpecialist(profile)) {
+    return allSections;
+  }
   return allSections.filter((sec) => {
     const hasSubjectMapping = getMappedSubjectsForSection(sec, profile).length > 0;
     const isClassTeacher = isClassTeacherForSection(sec, 'teacher', profile);
@@ -219,6 +294,7 @@ export function getVisibleSectionsForUser(
 /**
  * Returns the list of subject names visible to the user in a given class section.
  * - Admin sees all subjects.
+ * - Specialist Page 3 teachers see ZERO academic subjects.
  * - Class Teacher of `section` sees ALL subjects in `section` (view-only for unmapped subjects).
  * - Subject Teacher (not Class Teacher of `section`) sees ONLY their mapped subject(s) in `section`.
  */
@@ -231,7 +307,7 @@ export function getVisibleSubjectsForClass(
   if (role === 'admin') {
     return allSubjectNames;
   }
-  if (!profile || !section || section === 'all') {
+  if (!profile || isCoScholasticSpecialist(profile) || !section || section === 'all') {
     return [];
   }
   if (isClassTeacherForSection(section, 'teacher', profile)) {
@@ -246,6 +322,7 @@ export function getVisibleSubjectsForClass(
 /**
  * Returns the list of subject names that the user is allowed to EDIT (marks & subject remarks) in `section`.
  * - Admin can edit all subjects.
+ * - Specialist Page 3 teachers can edit ZERO academic subjects.
  * - Teacher can ONLY edit subjects explicitly mapped to them in `section` (even if they are Class Teacher of `section`).
  * - Class Teacher has strictly view-only access ("just see, no modification") for all unmapped subjects in their class.
  */
@@ -258,7 +335,7 @@ export function getEditableSubjectsForClass(
   if (role === 'admin') {
     return allSubjectNames;
   }
-  if (!profile || !section || section === 'all') {
+  if (!profile || isCoScholasticSpecialist(profile) || !section || section === 'all') {
     return [];
   }
   const mappedSubjects = getMappedSubjectsForSection(section, profile);
@@ -277,9 +354,139 @@ export function canUserEditSubjectInClass(
   profile?: TeacherProfile | null
 ): boolean {
   if (role === 'admin') return true;
-  if (!profile || !section || !subjectName || section === 'all') return false;
+  if (!profile || isCoScholasticSpecialist(profile) || !section || !subjectName || section === 'all') {
+    return false;
+  }
   const mappedSubjects = getMappedSubjectsForSection(section, profile);
   return mappedSubjects.some((mapped) => subjectsMatch(mapped, subjectName));
+}
+
+/**
+ * Resolves the list of SA exam IDs currently open ("Live") for Page 3 Co-Scholastic specialist editing.
+ * - PT exams are always excluded because Page 3 Co-Scholastic remarks belong strictly to SA report cards.
+ * - When `liveCoScholasticExamIds` is explicitly stored by Admin, only those valid SA exams are returned.
+ * - When unset/undefined (legacy state), defaults to `[liveExamId]` if `liveExamId` is an SA exam, otherwise `[]`.
+ */
+export function resolveLiveCoScholasticExamIds(params: {
+  liveCoScholasticExamIds?: string[] | null;
+  liveExamId?: string | null;
+  examConfigs?: Record<string, ExamConfig> | null;
+}): string[] {
+  const configs = params.examConfigs || {};
+  const configKeys = Object.keys(configs);
+  const isValidSaExam = (examId: string): boolean => {
+    const clean = (examId || '').trim();
+    if (!clean) return false;
+    const cfg = configs[clean];
+    if (configKeys.length > 0 && !cfg) return false;
+    return !isPtExam(cfg?.code || clean);
+  };
+
+  if (Array.isArray(params.liveCoScholasticExamIds)) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const rawId of params.liveCoScholasticExamIds) {
+      if (typeof rawId !== 'string') continue;
+      const clean = rawId.trim();
+      if (isValidSaExam(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  const cleanLive = typeof params.liveExamId === 'string' ? params.liveExamId.trim() : '';
+  return cleanLive && isValidSaExam(cleanLive) ? [cleanLive] : [];
+}
+
+/**
+ * Returns the Page 3 Co-Scholastic indicator keys a user is permitted to edit.
+ */
+export function getAllowedCoScholasticKeysForUser(
+  role: 'admin' | 'teacher',
+  profile?: TeacherProfile | null
+): SaCoScholasticIndicatorKey[] {
+  if (role === 'admin') {
+    return [...SA_CO_SCHOLASTIC_INDICATOR_KEYS];
+  }
+  if (!profile) return [];
+  if (isCoScholasticSpecialist(profile)) {
+    return sanitizeAllowedCoScholasticKeys(profile.allowedCoScholasticKeys);
+  }
+  if (profile.classTeacherOf) {
+    return [...SA_CO_SCHOLASTIC_INDICATOR_KEYS];
+  }
+  return [];
+}
+
+/**
+ * Checks whether a user can edit a specific Page 3 Co-Scholastic indicator key in `section`.
+ */
+export function canUserEditCoScholasticKey(
+  section: string,
+  key: SaCoScholasticIndicatorKey,
+  role: 'admin' | 'teacher',
+  profile?: TeacherProfile | null
+): boolean {
+  if (role === 'admin') return true;
+  if (!profile) return false;
+  if (isCoScholasticSpecialist(profile)) {
+    return sanitizeAllowedCoScholasticKeys(profile.allowedCoScholasticKeys).includes(key);
+  }
+  return isClassTeacherForSection(section, 'teacher', profile);
+}
+
+/**
+ * Checks whether the current user is permitted to edit Page 3 Co-Scholastic remarks for `examId`.
+ * - Admin: always true.
+ * - Specialist (`co_scholastic`): true ONLY when `examId` is an SA exam (never PT) AND in `liveCoScholasticExamIds`.
+ * - Academic Class Teacher: true when `examId` matches `liveExamId` (or `!liveExamId`).
+ */
+export function canUserEditCoScholasticExam(params: {
+  examId: string | null | undefined;
+  liveExamId: string | null | undefined;
+  liveCoScholasticExamIds?: string[] | null;
+  examConfigs?: Record<string, ExamConfig> | null;
+  role: 'admin' | 'teacher';
+  profile?: TeacherProfile | null;
+}): boolean {
+  const { examId, liveExamId, liveCoScholasticExamIds, examConfigs, role, profile } = params;
+  if (role === 'admin') return true;
+  if (!profile) return false;
+  const cleanExam = typeof examId === 'string' ? examId.trim() : '';
+  if (!cleanExam) return false;
+
+  if (isCoScholasticSpecialist(profile)) {
+    const cfg = examConfigs?.[cleanExam];
+    if (isPtExam(cfg?.code || cleanExam)) return false;
+    const liveSaIds = resolveLiveCoScholasticExamIds({
+      liveCoScholasticExamIds,
+      liveExamId,
+      examConfigs,
+    });
+    return liveSaIds.includes(cleanExam);
+  }
+
+  return canUserEditExam(cleanExam, liveExamId, role);
+}
+
+/**
+ * Checks whether the current user is permitted to edit marks or remarks for `examId`.
+ * - Admin can always edit any exam (live or archived).
+ * - When Admin has configured a `liveExamId`, teachers can ONLY edit that live exam
+ *   and have strictly view-only access to all other exams.
+ */
+export function canUserEditExam(
+  examId: string | null | undefined,
+  liveExamId: string | null | undefined,
+  role: 'admin' | 'teacher'
+): boolean {
+  if (role === 'admin') return true;
+  const cleanLive = typeof liveExamId === 'string' ? liveExamId.trim() : '';
+  if (!cleanLive) return true;
+  const cleanExam = typeof examId === 'string' ? examId.trim() : '';
+  return cleanExam === cleanLive;
 }
 
 /**
@@ -291,7 +498,11 @@ export function canUserViewSection(
   profile?: TeacherProfile | null
 ): boolean {
   if (role === 'admin') return true;
-  if (!profile || !section || section === 'all') return false;
+  if (!profile || !section) return false;
+  if (isCoScholasticSpecialist(profile)) {
+    return true;
+  }
+  if (section === 'all') return false;
   return (
     getMappedSubjectsForSection(section, profile).length > 0 ||
     isClassTeacherForSection(section, 'teacher', profile)
@@ -537,6 +748,16 @@ export function resolveInitialTeacherSection(
   profile: TeacherProfile | null | undefined,
   subjectNames: string[]
 ): string {
+  if (isCoScholasticSpecialist(profile)) {
+    if (allSections.length === 0) return '__NONE__';
+    if (candidateSection === 'all') return 'all';
+    if (candidateSection) {
+      const matched = allSections.find((sec) => sectionsMatch(sec, candidateSection));
+      if (matched) return matched;
+    }
+    return 'all';
+  }
+
   const visible = getVisibleSectionsForUser(allSections, 'teacher', profile);
   if (visible.length === 0) return '__NONE__';
 
@@ -640,6 +861,50 @@ export function resolveInitialTeacherExam(params: {
 }
 
 /**
+ * Picks the best initial SA exam for a Page 3 Co-Scholastic specialist account:
+ * - Prefers `preferredExam` if it is a Live SA exam.
+ * - Otherwise picks the first configured Live SA exam.
+ * - Otherwise picks the first configured SA exam (never PT).
+ */
+export function resolveInitialSpecialistExam(params: {
+  preferredExam?: string | null;
+  liveExamId?: string | null;
+  liveCoScholasticExamIds?: string[] | null;
+  examConfigs?: Record<string, ExamConfig> | null;
+}): string {
+  const configs = params.examConfigs || {};
+  const examIds = Object.keys(configs);
+  if (examIds.length === 0) return params.preferredExam || 'SA-1';
+
+  const isSaExamId = (id: string): boolean => {
+    const cfg = configs[id];
+    return Boolean(cfg) && !isPtExam(cfg.code || id);
+  };
+
+  const liveSaIds = resolveLiveCoScholasticExamIds({
+    liveCoScholasticExamIds: params.liveCoScholasticExamIds,
+    liveExamId: params.liveExamId,
+    examConfigs: configs,
+  });
+
+  const cleanPreferred =
+    typeof params.preferredExam === 'string' ? params.preferredExam.trim() : '';
+  if (cleanPreferred && liveSaIds.includes(cleanPreferred) && isSaExamId(cleanPreferred)) {
+    return cleanPreferred;
+  }
+  if (liveSaIds.length > 0 && isSaExamId(liveSaIds[0])) {
+    return liveSaIds[0];
+  }
+
+  if (cleanPreferred && isSaExamId(cleanPreferred)) {
+    return cleanPreferred;
+  }
+
+  const firstSa = examIds.find((id) => isSaExamId(id));
+  return firstSa || examIds[0] || 'SA-1';
+}
+
+/**
  * Compares two TeacherProfile snapshots by their effective permission fields
  * so 10-second background polling detects Admin reassignments immediately.
  */
@@ -651,6 +916,15 @@ export function didTeacherPermissionsChange(
   if (!prev || !next) return true;
   if (prev.username !== next.username) return true;
   if (prev.name !== next.name) return true;
+  if (getEffectiveTeacherType(prev) !== getEffectiveTeacherType(next)) return true;
+
+  const prevCoKeys = [...sanitizeAllowedCoScholasticKeys(prev.allowedCoScholasticKeys)].sort();
+  const nextCoKeys = [...sanitizeAllowedCoScholasticKeys(next.allowedCoScholasticKeys)].sort();
+  if (prevCoKeys.length !== nextCoKeys.length) return true;
+  for (let i = 0; i < prevCoKeys.length; i++) {
+    if (prevCoKeys[i] !== nextCoKeys[i]) return true;
+  }
+
   if (!subjectsMatch(prev.assignedSubject, next.assignedSubject)) return true;
   if ((prev.classTeacherOf || null) !== (next.classTeacherOf || null)) return true;
 
@@ -674,3 +948,126 @@ export function didTeacherPermissionsChange(
 
   return false;
 }
+
+export interface TeacherCoverageSlot {
+  section: string;
+  subject: string;
+  teachers: Array<{ id: string; name: string; username: string }>;
+  status: 'unassigned' | 'assigned' | 'overlap';
+}
+
+export interface TeacherCoverageClassRow {
+  section: string;
+  classTeachers: Array<{ id: string; name: string; username: string }>;
+  classTeacherStatus: 'missing' | 'assigned' | 'conflict';
+  slots: TeacherCoverageSlot[];
+  unassignedSubjectsCount: number;
+  overlapSubjectsCount: number;
+}
+
+export interface TeacherCoverageMatrix {
+  subjects: string[];
+  rows: TeacherCoverageClassRow[];
+  totalSlots: number;
+  coveredSlots: number;
+  unassignedSlots: number;
+  overlapSlots: number;
+  classesMissingClassTeacher: number;
+  classesWithClassTeacherConflict: number;
+}
+
+/**
+ * Builds an admin coverage & conflict audit matrix across all school classes and subjects.
+ * Highlights missing Class Teachers, duplicate Class Teachers, unassigned subject slots,
+ * and overlapping teacher assignments for the same (class, subject) pair.
+ */
+export function buildTeacherCoverageMatrix(params: {
+  teachers: TeacherProfile[];
+  sections: string[];
+  subjects: string[];
+}): TeacherCoverageMatrix {
+  const cleanSections = Array.from(
+    new Set(params.sections.map((s) => (s || '').trim()).filter(Boolean))
+  );
+  const cleanSubjects = Array.from(
+    new Set(params.subjects.map((s) => (s || '').trim()).filter(Boolean))
+  );
+  const teachers = (Array.isArray(params.teachers) ? params.teachers : []).filter(
+    (t) => !isCoScholasticSpecialist(t)
+  );
+
+  let totalSlots = 0;
+  let coveredSlots = 0;
+  let unassignedSlots = 0;
+  let overlapSlots = 0;
+  let classesMissingClassTeacher = 0;
+  let classesWithClassTeacherConflict = 0;
+
+  const rows: TeacherCoverageClassRow[] = cleanSections.map((section) => {
+    const classTeachers = teachers
+      .filter((t) => isClassTeacherForSection(section, 'teacher', t))
+      .map((t) => ({ id: t.id, name: t.name, username: t.username }));
+
+    const classTeacherStatus: TeacherCoverageClassRow['classTeacherStatus'] =
+      classTeachers.length === 0
+        ? 'missing'
+        : classTeachers.length === 1
+          ? 'assigned'
+          : 'conflict';
+
+    if (classTeacherStatus === 'missing') classesMissingClassTeacher += 1;
+    if (classTeacherStatus === 'conflict') classesWithClassTeacherConflict += 1;
+
+    let unassignedSubjectsCount = 0;
+    let overlapSubjectsCount = 0;
+
+    const slots: TeacherCoverageSlot[] = cleanSubjects.map((subject) => {
+      totalSlots += 1;
+      const matched = teachers
+        .filter((t) => canUserEditSubjectInClass(section, subject, 'teacher', t))
+        .map((t) => ({ id: t.id, name: t.name, username: t.username }));
+
+      const status: TeacherCoverageSlot['status'] =
+        matched.length === 0 ? 'unassigned' : matched.length === 1 ? 'assigned' : 'overlap';
+
+      if (status === 'unassigned') {
+        unassignedSlots += 1;
+        unassignedSubjectsCount += 1;
+      } else {
+        coveredSlots += 1;
+        if (status === 'overlap') {
+          overlapSlots += 1;
+          overlapSubjectsCount += 1;
+        }
+      }
+
+      return {
+        section,
+        subject,
+        teachers: matched,
+        status,
+      };
+    });
+
+    return {
+      section,
+      classTeachers,
+      classTeacherStatus,
+      slots,
+      unassignedSubjectsCount,
+      overlapSubjectsCount,
+    };
+  });
+
+  return {
+    subjects: cleanSubjects,
+    rows,
+    totalSlots,
+    coveredSlots,
+    unassignedSlots,
+    overlapSlots,
+    classesMissingClassTeacher,
+    classesWithClassTeacherConflict,
+  };
+}
+

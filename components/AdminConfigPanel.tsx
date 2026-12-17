@@ -4,26 +4,63 @@ import React, { useState } from 'react';
 import {
   Plus,
   Trash2,
+  Check,
   CheckCircle2,
   RotateCcw,
   Layers,
-  BookOpen,
-  Link2,
   X,
-  SlidersHorizontal,
-  Calculator,
-  Check,
-  FileSpreadsheet,
-  Award,
-  Download,
   Eraser,
+  Lock,
+  CalendarRange,
 } from 'lucide-react';
-import GoogleSheetsConnectCard from '@/components/GoogleSheetsConnectCard';
+import dynamic from 'next/dynamic';
+import { resilientImport } from '@/lib/resilient-dynamic';
+import SchoolServerDatabaseCard from '@/components/SchoolServerDatabaseCard';
+import SecurityAuditTrailCard from '@/components/SecurityAuditTrailCard';
 import TotalCalculationFormulaCard from '@/components/TotalCalculationFormulaCard';
-import ClassesStudentsManager from '@/components/ClassesStudentsManager';
-import TeacherAccessManager from '@/components/TeacherAccessManager';
-import StudentInfoSheet from '@/components/StudentInfoSheet';
-import CustomSelect from '@/components/CustomSelect';
+
+const AcademicSessionManagerModal = dynamic(
+  () => resilientImport(() => import('@/components/AcademicSessionManagerModal')),
+  { ssr: false }
+);
+const ClassesStudentsManager = dynamic(
+  () => resilientImport(() => import('@/components/ClassesStudentsManager')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-white border border-slate-200/85 rounded-2xl px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] animate-pulse">
+        <div className="flex items-center justify-between gap-3 min-h-[38px]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-slate-100" />
+            <div className="h-4 w-36 rounded bg-slate-100" />
+          </div>
+          <div className="h-8 w-28 rounded-xl bg-slate-100" />
+        </div>
+      </div>
+    ),
+  }
+);
+const TeacherAccessManager = dynamic(
+  () => resilientImport(() => import('@/components/TeacherAccessManager')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-white border border-slate-200/85 rounded-2xl px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] animate-pulse">
+        <div className="flex items-center justify-between gap-3 min-h-[38px]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-slate-100" />
+            <div className="h-4 w-32 rounded bg-slate-100" />
+          </div>
+          <div className="h-8 w-28 rounded-xl bg-slate-100" />
+        </div>
+      </div>
+    ),
+  }
+);
+const StudentInfoSheet = dynamic(
+  () => resilientImport(() => import('@/components/StudentInfoSheet')),
+  { ssr: false }
+);
 import {
   ClassDefinition,
   DEFAULT_SVA_CLASSES,
@@ -31,21 +68,26 @@ import {
   SubjectConfig,
   InternalComponentConfig,
   StudentReportRow,
-  TotalFormulaType,
   getDefaultSubjectComponents,
-  evaluateCustomFormula,
   getEffectiveExamConfigForClass,
+  isPtExam,
 } from '@/lib/report-card-types';
 import {
   formatClassGradeShortLabel,
   getGradeForSection,
   scaleComponentsToMaxMarks,
 } from '@/lib/erp-persistence';
+import { resolveLiveCoScholasticExamIds } from '@/lib/teacher-permissions';
 import type { BulkStudentCandidate } from '@/lib/student-bulk-import';
 
 interface AdminConfigPanelProps {
   examConfigs: Record<string, ExamConfig>;
   activeExamId: string;
+  liveExamId?: string;
+  liveCoScholasticExamIds?: string[];
+  academicSession?: string;
+  onSetLiveExam?: (examId: string) => void;
+  onSetLiveCoScholasticExams?: (examIds: string[]) => void;
   selectedClass?: string;
   classes?: ClassDefinition[];
   onAddClass?: (grade: string, section: string) => boolean;
@@ -114,6 +156,8 @@ interface AdminConfigPanelProps {
   sheetsSyncStatus?: 'idle' | 'syncing' | 'synced' | 'error';
   lastSyncTime?: string | null;
   onGasUrlSaved?: () => void;
+  onBackupRestored?: () => void;
+  onDataRefresh?: () => void;
   students?: StudentReportRow[];
   exportExam?: string;
   setExportExam?: (val: string) => void;
@@ -164,6 +208,11 @@ function buildSpecificClassOptions(
 export default function AdminConfigPanel({
   examConfigs,
   activeExamId,
+  liveExamId,
+  liveCoScholasticExamIds,
+  academicSession = '2025-2026',
+  onSetLiveExam,
+  onSetLiveCoScholasticExams,
   selectedClass,
   classes = DEFAULT_SVA_CLASSES,
   onAddClass,
@@ -187,7 +236,8 @@ export default function AdminConfigPanel({
   showToast,
   sheetsSyncStatus = 'idle',
   lastSyncTime = null,
-  onGasUrlSaved,
+  onBackupRestored,
+  onDataRefresh,
   students = [],
   exportExam,
   setExportExam,
@@ -202,6 +252,7 @@ export default function AdminConfigPanel({
   teacherMappingsVersion = 0,
 }: AdminConfigPanelProps) {
   const [activeSheetSection, setActiveSheetSection] = useState<string | null>(null);
+  const [isSessionsModalOpen, setIsSessionsModalOpen] = useState(false);
   const specificClassOptions = React.useMemo(
     () => buildSpecificClassOptions(classes),
     [classes]
@@ -232,7 +283,7 @@ export default function AdminConfigPanel({
   // Class Scope state: 'ALL' (All Classes) vs 'SPECIFIC' (Specific Class)
   const [classScopeMode, setClassScopeMode] = useState<'ALL' | 'SPECIFIC'>('ALL');
   const [selectedSpecificClass, setSelectedSpecificClass] = useState<string>(
-    selectedClass && selectedClass !== 'all' ? selectedClass : 'Diamond'
+    selectedClass && selectedClass !== 'all' ? selectedClass : classes[0]?.section || ''
   );
 
   const [prevSelectedClass, setPrevSelectedClass] = useState<string | undefined>(selectedClass);
@@ -241,6 +292,12 @@ export default function AdminConfigPanel({
     if (selectedClass && selectedClass !== 'all') {
       setSelectedSpecificClass(selectedClass);
     }
+  }
+  if (
+    specificClassOptions.length > 0 &&
+    !specificClassOptions.some((o) => o.value === selectedSpecificClass)
+  ) {
+    setSelectedSpecificClass(specificClassOptions[0].value);
   }
 
   const activeClassScope = classScopeMode === 'ALL' ? 'ALL' : selectedSpecificClass;
@@ -255,6 +312,7 @@ export default function AdminConfigPanel({
 
   // Create New Exam Modal state
   const [isCreatingNew, setIsCreatingNew] = useState<boolean>(false);
+  const [confirmDeleteExamId, setConfirmDeleteExamId] = useState<string | null>(null);
   const [newExamTitle, setNewExamTitle] = useState<string>('');
   const [newExamCode, setNewExamCode] = useState<string>('');
   const [newExamDefaultMax, setNewExamDefaultMax] = useState<number>(100);
@@ -385,90 +443,6 @@ export default function AdminConfigPanel({
     );
     showToast(`Reset ${getClassDisplayLabel(clsKey)} to All Classes settings`);
   };
-
-  const [selectedTokenSubject, setSelectedTokenSubject] = useState<string>('English');
-
-  const handleSetTotalFormula = (formulaType: TotalFormulaType) => {
-    handleConfigChange((prev) => ({
-      ...prev,
-      totalFormula: formulaType,
-      customFormula:
-        formulaType === 'CUSTOM' && !prev.customFormula
-          ? 'SUM_MAIN + SUM_INTERNAL'
-          : prev.customFormula,
-    }));
-  };
-
-  const handleCustomFormulaChange = (newFormula: string) => {
-    handleConfigChange((prev) => ({
-      ...prev,
-      customFormula: newFormula,
-    }));
-  };
-
-  const handleInsertFormulaToken = (token: string) => {
-    handleConfigChange((prev) => {
-      const cur = (prev.customFormula || '').trim();
-      let nextStr = '';
-      if (!cur) {
-        nextStr = token;
-      } else if (
-        ['+', '-', '*', '/', '(', ')'].includes(token) ||
-        cur.endsWith('(') ||
-        cur.endsWith('+') ||
-        cur.endsWith('-') ||
-        cur.endsWith('*') ||
-        cur.endsWith('/') ||
-        token.startsWith(')') ||
-        token.startsWith('*')
-      ) {
-        nextStr = `${cur} ${token}`;
-      } else {
-        nextStr = `${cur} + ${token}`;
-      }
-      return {
-        ...prev,
-        customFormula: nextStr,
-      };
-    });
-  };
-
-  const currentTotalFormula: TotalFormulaType =
-    currentConfig.totalFormula === 'CUSTOM' ? 'CUSTOM' : 'SUM';
-  const currentCustomFormula = currentConfig.customFormula || 'SUM_MAIN + SUM_INTERNAL';
-
-  const sampleStudent = React.useMemo(() => {
-    if (!students || students.length === 0) return null;
-    if (activeClassScope !== 'ALL') {
-      const match = students.find(
-        (s) =>
-          s.section === activeClassScope ||
-          s.class === activeClassScope ||
-          getGradeForSection(classes, s.section) === activeClassScope
-      );
-      if (match) return match;
-    }
-    return students[0];
-  }, [students, activeClassScope, classes]);
-
-  const previewEvaluation = React.useMemo(() => {
-    if (!currentConfig.subjects || currentConfig.subjects.length === 0) return null;
-    const formulaToTest =
-      currentTotalFormula === 'CUSTOM' ? currentCustomFormula : currentTotalFormula;
-    if (sampleStudent) {
-      return evaluateCustomFormula(
-        formulaToTest,
-        sampleStudent.marks,
-        currentConfig.subjects,
-        sampleStudent.breakdowns
-      );
-    }
-    const sampleMarks: Record<string, number> = {};
-    currentConfig.subjects.forEach((s) => {
-      sampleMarks[s.name] = Math.round(s.maxMarks * 0.82);
-    });
-    return evaluateCustomFormula(formulaToTest, sampleMarks, currentConfig.subjects);
-  }, [currentTotalFormula, currentCustomFormula, sampleStudent, currentConfig.subjects]);
 
   // Get components for a subject
   const getSubjectComponents = (sub: SubjectConfig): InternalComponentConfig[] => {
@@ -953,6 +927,7 @@ export default function AdminConfigPanel({
           }
           onAddStudent={(input) => onAddStudentFromSettings?.(input)}
           onDeleteStudent={(studentId) => onDeleteStudent?.(studentId)}
+          onDataRefresh={onDataRefresh || onBackupRestored}
           showToast={showToast}
         />
       </div>
@@ -960,47 +935,58 @@ export default function AdminConfigPanel({
   }
 
   return (
-    <div className="w-full min-w-0 max-w-5xl mx-auto space-y-6 pb-20">
+    <div className="w-full min-w-0 max-w-6xl mx-auto space-y-5 pb-16">
       {/* Page Header Strip */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="text-lg sm:text-[22px] font-bold tracking-[-0.02em] text-slate-900">
             Settings
           </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-0.5 font-normal">
-            Manage classes, student info sheets, exams, assessment breakdowns, and passing rules.
+          <p className="hidden sm:block text-xs text-slate-500 mt-0.5 font-normal">
+            Manage classes, student sheets, teacher access, exams, and passing rules.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="open-academic-sessions-btn"
+            onClick={() => setIsSessionsModalOpen(true)}
+            className="h-9 px-3.5 text-xs font-medium text-slate-800 hover:text-slate-950 bg-white hover:bg-slate-50 rounded-xl transition-all duration-150 flex items-center gap-1.5 cursor-pointer border border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0 tabular-nums"
+          >
+            <CalendarRange className="w-3.5 h-3.5 text-slate-600" />
+            <span>Session: {academicSession}</span>
+          </button>
+
           {onOpenClearMarksRemarks && (
             <button
               type="button"
               onClick={onOpenClearMarksRemarks}
-              className="px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-xl transition-all duration-150 flex items-center gap-1.5 cursor-pointer border border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0"
+              className="h-9 px-3.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-xl transition-all duration-150 flex items-center gap-1.5 cursor-pointer border border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)] whitespace-nowrap shrink-0"
             >
               <Eraser className="w-3.5 h-3.5 text-slate-500" />
-              <span>Clear Marks & Remarks</span>
+              <span>Clear Data</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => setIsCreatingNew(true)}
-            className="px-3.5 py-1.5 text-xs sm:text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-all duration-150 flex items-center gap-1.5 cursor-pointer shadow-[0_1px_2px_rgba(37,99,235,0.28),inset_0_1px_0_rgba(255,255,255,0.16)] active:scale-[0.99] whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            New Exam
-          </button>
 
           <button
             type="button"
             onClick={onResetDefaults}
             title="Restore default CBSE demo data and settings"
             aria-label="Reset all settings to defaults"
-            className="p-2 text-slate-400 hover:text-slate-700 bg-white hover:bg-slate-50 rounded-xl transition-all duration-150 cursor-pointer border border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0"
+            className="h-9 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-xl transition-all duration-150 inline-flex items-center justify-center gap-1.5 cursor-pointer border border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+            <span>Reset Demo</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsCreatingNew(true)}
+            className="h-9 px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-all duration-150 flex items-center gap-1.5 cursor-pointer shadow-[0_1px_2px_rgba(37,99,235,0.28),inset_0_1px_0_rgba(255,255,255,0.16)] active:scale-[0.99] whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Exam</span>
           </button>
         </div>
       </div>
@@ -1020,6 +1006,9 @@ export default function AdminConfigPanel({
           onDeleteClass ? onDeleteClass(classId) : false
         }
         onAddStudent={(input) => onAddStudentFromSettings?.(input)}
+        onUpdateStudentsBatch={onUpdateStudentsBatch}
+        onPromotionApplied={onBackupRestored}
+        showToast={showToast}
       />
 
       {/* Teacher Accounts & Class-Subject Mapping Section */}
@@ -1038,16 +1027,121 @@ export default function AdminConfigPanel({
         refreshTrigger={teacherMappingsVersion}
       />
 
+      {/* Live Exam Control for Teachers */}
+      {onSetLiveExam && Object.keys(examConfigs).length > 0 && (() => {
+        const saExams = Object.values(examConfigs).filter((ex) => !isPtExam(ex.code || ex.id));
+        const activeLiveSaIds = resolveLiveCoScholasticExamIds({
+          liveCoScholasticExamIds,
+          liveExamId: liveExamId || activeExamId,
+          examConfigs,
+        });
+
+        return (
+          <div className="bg-white border border-slate-200/85 rounded-2xl p-4 sm:p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Active Exam for Teachers
+                  </h2>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Teachers can enter marks and remarks for this exam. Other exams remain view-only.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <label
+                  htmlFor="admin-live-exam-select"
+                  className="text-[11px] font-medium text-slate-500 whitespace-nowrap"
+                >
+                  Active Exam
+                </label>
+                <select
+                  id="admin-live-exam-select"
+                  aria-label="Live Exam for Teachers"
+                  value={liveExamId || activeExamId}
+                  onChange={(e) => onSetLiveExam(e.target.value)}
+                  className="h-9 min-w-[170px] rounded-xl border border-slate-200/90 bg-white px-3 text-xs font-semibold text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.03)] focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15 cursor-pointer"
+                >
+                  {Object.values(examConfigs).map((ex) => {
+                    const code = ex.code || ex.id;
+                    const label = ex.name.startsWith(code) ? ex.name : `${code} — ${ex.name}`;
+                    return (
+                      <option key={ex.id} value={ex.id}>
+                        {label}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+
+            {onSetLiveCoScholasticExams && saExams.length > 0 && (
+              <div className="pt-3.5 mt-3.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Live SA Exams for Page 3 Remarks (Specialists)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Page 3 specialists (Sports, Art, Music) can edit remarks only in selected SA exams — never PT exams.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {saExams.map((ex) => {
+                    const isLiveSa = activeLiveSaIds.includes(ex.id);
+                    const code = ex.code || ex.id;
+                    return (
+                      <button
+                        key={ex.id}
+                        type="button"
+                        data-testid={`toggle-live-sa-${ex.id}`}
+                        aria-pressed={isLiveSa}
+                        onClick={() => {
+                          const nextIds = isLiveSa
+                            ? activeLiveSaIds.filter((id) => id !== ex.id)
+                            : [...activeLiveSaIds, ex.id];
+                          onSetLiveCoScholasticExams(nextIds);
+                        }}
+                        className={`h-8 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                          isLiveSa
+                            ? 'bg-emerald-50/90 border-emerald-500/80 text-emerald-800 shadow-[0_1px_2px_rgba(16,185,129,0.08)]'
+                            : 'bg-slate-50/70 hover:bg-slate-100/80 border-slate-200/90 text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <span
+                          className={`w-3.5 h-3.5 rounded flex items-center justify-center border ${
+                            isLiveSa
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-white border-slate-300 text-transparent'
+                          }`}
+                        >
+                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                        </span>
+                        <span>{code}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Main Grid: Left Navigation + Right Content */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-4 md:gap-6 items-start">
-        {/* Left Minimal Sidebar: Exams (Horizontal scrollable strip on phone, vertical sidebar on desktop) */}
-        <div className="md:col-span-3 space-y-1.5 min-w-0">
+        {/* Left Minimal Sidebar: Exams (sticky on desktop so switching exams is instant while scrolling) */}
+        <div className="md:col-span-3 md:sticky md:top-20 self-start space-y-1.5 min-w-0">
           <div className="text-[11px] font-semibold text-slate-400 tracking-wide px-1 md:px-3 py-0.5 md:py-1">
             Exams
           </div>
           <div className="flex md:flex-col gap-1.5 md:gap-0.5 overflow-x-auto no-scrollbar pb-1 md:pb-0">
             {Object.values(examConfigs).map((ex) => {
               const isSelected = ex.id === currentConfig.id;
+              const isLive = ex.id === (liveExamId || activeExamId);
               const canDelete = Object.keys(examConfigs).length > 1;
               const subMax = ex.subjects[0]?.maxMarks || 100;
 
@@ -1068,6 +1162,11 @@ export default function AdminConfigPanel({
                     }`}>
                       {subMax}m
                     </span>
+                    {isLive && (
+                      <span className="text-[11px] font-semibold text-emerald-700 whitespace-nowrap">
+                        · Live
+                      </span>
+                    )}
                   </div>
 
                   {canDelete && (
@@ -1076,13 +1175,7 @@ export default function AdminConfigPanel({
                       aria-label={`Delete ${ex.code || ex.id}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteExam(ex.id);
-                        if (editingExamId === ex.id) {
-                          const remaining = Object.keys(examConfigs).filter(
-                            (k) => k !== ex.id
-                          );
-                          setEditingExamId(remaining[0] || 'SA-1');
-                        }
+                        setConfirmDeleteExamId(ex.id);
                       }}
                       className="opacity-100 md:opacity-0 md:group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-600 rounded-md transition-opacity cursor-pointer"
                     >
@@ -1100,19 +1193,37 @@ export default function AdminConfigPanel({
           {/* Section: Exam Header, Class Scope & Mode */}
           <div className="bg-white border border-slate-200/85 rounded-2xl p-4 sm:p-5 space-y-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex-1">
+              <div className="flex-1 min-w-0">
                 <label className="text-[11px] font-medium text-slate-400 block mb-0.5">Exam Name</label>
-                <input
-                  type="text"
-                  value={currentConfig.name}
-                  onChange={(e) =>
-                    handleConfigChange((prev) => ({
-                      ...prev,
-                      name: e.target.value,
-                    }))
-                  }
-                  className="w-full max-w-sm text-sm font-semibold text-slate-900 bg-transparent focus:outline-none focus:ring-0 border-b border-transparent hover:border-slate-300 focus:border-slate-900 py-0.5 transition-colors"
-                />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="text"
+                    value={currentConfig.name}
+                    onChange={(e) =>
+                      handleConfigChange((prev) => ({
+                        ...prev,
+                        name: e.target.value,
+                      }))
+                    }
+                    className="w-full max-w-sm text-sm font-semibold text-slate-900 bg-transparent focus:outline-none focus:ring-0 border-b border-transparent hover:border-slate-300 focus:border-slate-900 py-0.5 transition-colors"
+                  />
+                  {onSetLiveExam && (
+                    currentConfig.id === (liveExamId || activeExamId) ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 whitespace-nowrap">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Live for teachers
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSetLiveExam(currentConfig.id)}
+                        className="h-7 px-2.5 text-[11px] font-medium text-blue-700 hover:text-blue-800 bg-blue-50/70 hover:bg-blue-50 border border-blue-200/80 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Set as Live Exam
+                      </button>
+                    )
+                  )}
+                </div>
               </div>
 
               {/* Segmented Control */}
@@ -1126,7 +1237,7 @@ export default function AdminConfigPanel({
                       : 'text-slate-500 hover:text-slate-900'
                   }`}
                 >
-                  Single Mark
+                  Single Score
                 </button>
                 <button
                   type="button"
@@ -1137,7 +1248,7 @@ export default function AdminConfigPanel({
                       : 'text-slate-500 hover:text-slate-900'
                   }`}
                 >
-                  Internal + Main Exam
+                  Internal + Written
                 </button>
               </div>
             </div>
@@ -1197,7 +1308,7 @@ export default function AdminConfigPanel({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-baseline gap-1.5 sm:gap-2">
                     <h2 className="text-sm font-semibold text-slate-900">
-                      Assessment Breakdown
+                      Marks Breakdown
                     </h2>
                     <span className="text-xs text-slate-300" aria-hidden="true">·</span>
                     <span className="text-xs font-medium text-slate-500">
@@ -1205,7 +1316,7 @@ export default function AdminConfigPanel({
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Columns configured for marks entry ({activeSplitTotal} marks total)
+                    Split each subject into internal assessment and written exam columns ({activeSplitTotal} marks total)
                   </p>
                 </div>
 
@@ -1355,12 +1466,12 @@ export default function AdminConfigPanel({
                   className="inline-flex items-center gap-1.5 text-xs text-slate-700 hover:text-slate-900 font-medium px-2 py-1 rounded hover:bg-slate-100 transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Internal Column
+                  Add Column
                 </button>
 
                 {otherExams.length > 0 && (
                   <div className="flex items-center gap-1 text-xs text-slate-500">
-                    <span>Link test:</span>
+                    <span>Import from:</span>
                     <select
                       defaultValue="none"
                       onChange={(e) => {
@@ -1369,10 +1480,10 @@ export default function AdminConfigPanel({
                       }}
                       className="text-xs bg-slate-50 border border-slate-200 rounded px-2 py-1 text-slate-700 focus:outline-none cursor-pointer"
                     >
-                      <option value="none">Choose test...</option>
+                      <option value="none">Select exam...</option>
                       {otherExams.map((ex) => (
                         <option key={ex.id} value={ex.id}>
-                          + Combine {ex.code || ex.id}
+                          + {ex.code || ex.id}
                         </option>
                       ))}
                     </select>
@@ -1457,7 +1568,7 @@ export default function AdminConfigPanel({
                         e.currentTarget.blur();
                       }
                     }}
-                    className="flex-1 min-w-0 font-medium text-slate-900 bg-transparent focus:outline-none focus:bg-white px-1.5 py-1 rounded border border-transparent focus:border-slate-300"
+                    className="flex-1 min-w-0 font-medium text-slate-900 bg-transparent hover:bg-white/80 focus:outline-none focus:bg-white px-2 py-1 rounded-md border border-transparent hover:border-slate-200/80 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 transition-colors"
                   />
 
                   <input
@@ -1485,7 +1596,7 @@ export default function AdminConfigPanel({
                         handleSubjectChange(idx, 'maxMarks', clamped);
                       }
                     }}
-                    className="w-14 sm:w-16 px-1 sm:px-1.5 py-1 text-center font-mono font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:bg-white shrink-0"
+                    className="w-14 sm:w-16 px-1.5 py-1 text-center font-mono tabular-nums font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 shrink-0 transition-colors"
                   />
 
                   <input
@@ -1515,7 +1626,7 @@ export default function AdminConfigPanel({
                         handleSubjectChange(idx, 'passMarks', clamped);
                       }
                     }}
-                    className="w-14 sm:w-16 px-1 sm:px-1.5 py-1 text-center font-mono font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:bg-white shrink-0"
+                    className="w-14 sm:w-16 px-1.5 py-1 text-center font-mono tabular-nums font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 shrink-0 transition-colors"
                   />
 
                   <div className="w-5 sm:w-6 flex justify-end shrink-0">
@@ -1569,15 +1680,16 @@ export default function AdminConfigPanel({
             showToast={showToast}
           />
 
-          {/* Section 4: Google Sheets Auto-Sync */}
-          <GoogleSheetsConnectCard
-            students={students}
-            examCount={Object.keys(examConfigs).length}
-            onUrlSaved={onGasUrlSaved}
+          {/* Section 4: Local School Server SQLite Database & Backup */}
+          <SchoolServerDatabaseCard
             showToast={showToast}
             lastSyncTime={lastSyncTime}
-            sheetsSyncStatus={sheetsSyncStatus}
+            syncStatus={sheetsSyncStatus}
+            onBackupRestored={onBackupRestored}
           />
+
+          {/* Section 5: 7-Day Security & Activity Audit Trail */}
+          <SecurityAuditTrailCard refreshTrigger={lastSyncTime} />
         </div>
       </div>
 
@@ -1679,6 +1791,61 @@ export default function AdminConfigPanel({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {isSessionsModalOpen && (
+        <AcademicSessionManagerModal
+          isOpen={isSessionsModalOpen}
+          onClose={() => setIsSessionsModalOpen(false)}
+          onSessionChanged={onBackupRestored}
+          showToast={showToast}
+        />
+      )}
+
+      {confirmDeleteExamId && examConfigs[confirmDeleteExamId] && (
+        <div
+          data-testid="confirm-delete-exam-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteExamId(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 backdrop-blur-xs p-4"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-sm p-5 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Delete Exam &ldquo;{examConfigs[confirmDeleteExamId].name || confirmDeleteExamId}&rdquo;?
+              </h3>
+              <p className="text-xs text-slate-500">
+                This will remove the exam configuration and its entered marks and remarks.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteExamId(null)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-exam-btn"
+                onClick={() => {
+                  const targetId = confirmDeleteExamId;
+                  setConfirmDeleteExamId(null);
+                  onDeleteExam(targetId);
+                  if (editingExamId === targetId) {
+                    const remaining = Object.keys(examConfigs).filter((k) => k !== targetId);
+                    setEditingExamId(remaining[0] || '');
+                  }
+                }}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-xs cursor-pointer"
+              >
+                Delete Exam
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -14,9 +14,32 @@ import {
   Eraser,
   Grid2x2Check,
   Users,
+  Camera,
+  FileText,
+  ClipboardList,
 } from 'lucide-react';
+import dynamic from 'next/dynamic';
 import CustomSelect from '@/components/CustomSelect';
-import BulkAddStudentsModal from '@/components/BulkAddStudentsModal';
+import { useTableVirtualizer } from '@/lib/use-table-virtualizer';
+import { resilientImport } from '@/lib/resilient-dynamic';
+
+const BulkAddStudentsModal = dynamic(
+  () => resilientImport(() => import('@/components/BulkAddStudentsModal')),
+  { ssr: false }
+);
+const BulkAttendanceCoScholasticModal = dynamic(
+  () => resilientImport(() => import('@/components/BulkAttendanceCoScholasticModal')),
+  { ssr: false }
+);
+const BulkStudentPhotoModal = dynamic(
+  () => resilientImport(() => import('@/components/BulkStudentPhotoModal')),
+  { ssr: false }
+);
+const StudentDossierModal = dynamic(
+  () => resilientImport(() => import('@/components/StudentDossierModal')),
+  { ssr: false }
+);
+import { isSafeDisplayImageUrl } from '@/lib/asset-client';
 import {
   ClassDefinition,
   SVA_SCHOOL_HOUSES,
@@ -84,6 +107,7 @@ interface StudentInfoSheetProps {
     attendanceOutOf?: string;
   }) => void;
   onDeleteStudent: (studentId: string) => void;
+  onDataRefresh?: () => void;
   showToast: (msg: string) => void;
   hideBackButton?: boolean;
   lockClassSwitch?: boolean;
@@ -141,15 +165,20 @@ export default function StudentInfoSheet({
   onBulkUpdateAttendanceOutOf,
   onAddStudent,
   onDeleteStudent,
+  onDataRefresh,
   showToast,
   hideBackButton = false,
   lockClassSwitch = false,
 }: StudentInfoSheetProps) {
   const [search, setSearch] = useState('');
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [bulkOutOf, setBulkOutOf] = useState('31');
+  const [bulkOutOfDraft, setBulkOutOfDraft] = useState<{ section: string; value: string } | null>(null);
   const [isAddingInline, setIsAddingInline] = useState(false);
   const [isBulkAddOpen, setIsBulkAddOpen] = useState(false);
+  const [isBulkPhotosOpen, setIsBulkPhotosOpen] = useState(false);
+  const [isBulkAttendanceOpen, setIsBulkAttendanceOpen] = useState(false);
+  const [transcriptStudentId, setTranscriptStudentId] = useState<string | null>(null);
+  const [confirmDeleteStudent, setConfirmDeleteStudent] = useState<StudentReportRow | null>(null);
 
   // Range selection state
   const [selectedRange, setSelectedRange] = useState<SheetSelectionRange | null>(null);
@@ -171,10 +200,11 @@ export default function StudentInfoSheet({
   const [newHouse, setNewHouse] = useState<string>(SVA_SCHOOL_HOUSES[0]);
   const [newHeight, setNewHeight] = useState('');
   const [newWeight, setNewWeight] = useState('');
-  const [newAttPresent, setNewAttPresent] = useState('31');
-  const [newAttOutOf, setNewAttOutOf] = useState('31');
+  const [newAttPresentDraft, setNewAttPresentDraft] = useState<{ section: string; value: string } | null>(null);
+  const [newAttOutOfDraft, setNewAttOutOfDraft] = useState<{ section: string; value: string } | null>(null);
 
   const cellRefs = useRef<Record<string, HTMLInputElement | HTMLSelectElement | null>>({});
+  const sheetScrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const handleGlobalMouseUp = () => {
@@ -205,9 +235,58 @@ export default function StudentInfoSheet({
       .sort((a, b) => (parseInt(a.rollNo, 10) || 0) - (parseInt(b.rollNo, 10) || 0));
   }, [students, classDef.section, search]);
 
-  const totalInClass = useMemo(
-    () => students.filter((s) => s.section === classDef.section).length,
+  const detectedClassOutOf = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of students) {
+      if (s.section !== classDef.section) continue;
+      const outOf = getSheetCellDisplayValue(s, 'attendanceOutOf', '');
+      if (outOf) {
+        counts.set(outOf, (counts.get(outOf) || 0) + 1);
+      }
+    }
+    let best = '31';
+    let bestCount = 0;
+    for (const [val, cnt] of counts.entries()) {
+      if (cnt > bestCount) {
+        best = val;
+        bestCount = cnt;
+      }
+    }
+    return best;
+  }, [students, classDef.section]);
+
+  const bulkOutOf =
+    bulkOutOfDraft?.section === classDef.section ? bulkOutOfDraft.value : detectedClassOutOf;
+  const newAttPresent =
+    newAttPresentDraft?.section === classDef.section
+      ? newAttPresentDraft.value
+      : detectedClassOutOf;
+  const newAttOutOf =
+    newAttOutOfDraft?.section === classDef.section ? newAttOutOfDraft.value : detectedClassOutOf;
+
+  const setBulkOutOf = useCallback(
+    (value: string) => setBulkOutOfDraft({ section: classDef.section, value }),
+    [classDef.section]
+  );
+  const setNewAttPresent = useCallback(
+    (value: string) => setNewAttPresentDraft({ section: classDef.section, value }),
+    [classDef.section]
+  );
+  const setNewAttOutOf = useCallback(
+    (value: string) => setNewAttOutOfDraft({ section: classDef.section, value }),
+    [classDef.section]
+  );
+
+  const classAllStudents = useMemo(
+    () => students.filter((s) => s.section === classDef.section),
     [students, classDef.section]
+  );
+
+  const totalInClass = classAllStudents.length;
+
+  const photosCountInClass = useMemo(
+    () => classAllStudents.filter((s) => isSafeDisplayImageUrl(s.photoUrl)).length,
+    [classAllStudents]
   );
 
   const normalizedRange = useMemo(
@@ -259,6 +338,31 @@ export default function StudentInfoSheet({
     );
   }, [classStudents.length, showToast]);
 
+  const sheetVirtualizer = useTableVirtualizer({
+    containerRef: sheetScrollContainerRef,
+    count: classStudents.length,
+    rowHeight: 37,
+    overscan: 12,
+    threshold: 55,
+    headerHeight: 38,
+    resetKey: `${classDef.section}::${search}`,
+  });
+
+  const focusSheetCell = useCallback(
+    (targetRow: number, targetCol: number) => {
+      const el = cellRefs.current[`${targetRow}:${targetCol}`];
+      if (el) {
+        el.focus();
+        return;
+      }
+      sheetVirtualizer.scrollToIndex(targetRow);
+      requestAnimationFrame(() => {
+        cellRefs.current[`${targetRow}:${targetCol}`]?.focus();
+      });
+    },
+    [sheetVirtualizer]
+  );
+
   const handleSelectColumn = useCallback(
     (colIdx: number) => {
       if (classStudents.length === 0) return;
@@ -267,9 +371,9 @@ export default function StudentInfoSheet({
         end: { rowIdx: classStudents.length - 1, colIdx },
       });
       setFocusedCell({ rowIdx: 0, colIdx });
-      cellRefs.current[`0:${colIdx}`]?.focus();
+      focusSheetCell(0, colIdx);
     },
-    [classStudents.length]
+    [classStudents.length, focusSheetCell]
   );
 
   const handleCopyRange = useCallback(async () => {
@@ -660,7 +764,7 @@ export default function StudentInfoSheet({
         end: { rowIdx: targetRow, colIdx },
       });
       setFocusedCell({ rowIdx: targetRow, colIdx });
-      cellRefs.current[`${targetRow}:${colIdx}`]?.focus();
+      focusSheetCell(targetRow, colIdx);
     } else if (e.key === 'ArrowUp') {
       if (e.currentTarget.tagName === 'SELECT') return;
       e.preventDefault();
@@ -670,7 +774,7 @@ export default function StudentInfoSheet({
         end: { rowIdx: targetRow, colIdx },
       });
       setFocusedCell({ rowIdx: targetRow, colIdx });
-      cellRefs.current[`${targetRow}:${colIdx}`]?.focus();
+      focusSheetCell(targetRow, colIdx);
     }
   };
 
@@ -839,6 +943,26 @@ export default function StudentInfoSheet({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="open-bulk-attendance-btn"
+            onClick={() => setIsBulkAttendanceOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-50 hover:text-slate-900 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ClipboardList className="w-3.5 h-3.5 text-slate-600" />
+            <span>Attendance &amp; Grades</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-bulk-student-photos-btn"
+            onClick={() => setIsBulkPhotosOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-50 hover:text-slate-900 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+          >
+            <Camera className="w-3.5 h-3.5 text-[#185ABD]" />
+            <span>Class Photos ({photosCountInClass}/{totalInClass})</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setIsBulkAddOpen(true)}
@@ -1069,7 +1193,7 @@ export default function StudentInfoSheet({
                 htmlFor="bulk-attendance-outof"
                 className="text-slate-500 font-medium whitespace-nowrap"
               >
-                Out Of
+                Working Days
               </label>
               <input
                 id="bulk-attendance-outof"
@@ -1090,7 +1214,7 @@ export default function StudentInfoSheet({
                   onBulkUpdateAttendanceOutOf(classDef.section, cleaned);
                   setDrafts({});
                 }}
-                title="Apply Attendance Out Of value to entire class"
+                title="Apply total working days to entire class"
                 className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-100 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Check className="w-3.5 h-3.5 text-blue-600" />
@@ -1131,27 +1255,29 @@ export default function StudentInfoSheet({
               <span>Paste</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleFillDown}
-              disabled={!canFillDown}
-              title="Fill top row value down selected rows (Ctrl+D)"
-              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5 text-slate-500" />
-              <span>Fill Down</span>
-            </button>
+            {canFillDown && (
+              <button
+                type="button"
+                onClick={handleFillDown}
+                title="Fill top row value down selected rows (Ctrl+D)"
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:bg-slate-100 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5 text-slate-500" />
+                <span>Fill Down</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={handleClearRange}
-              disabled={!canClearRange}
-              title="Clear selected optional fields (Delete)"
-              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200/90 hover:text-rose-700 hover:bg-rose-50 hover:border-rose-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Eraser className="w-3.5 h-3.5" />
-              <span>Clear</span>
-            </button>
+            {canClearRange && (
+              <button
+                type="button"
+                onClick={handleClearRange}
+                title="Clear selected optional fields (Delete)"
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200/90 hover:text-rose-700 hover:bg-rose-50 hover:border-rose-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1211,7 +1337,7 @@ export default function StudentInfoSheet({
           </div>
         )}
 
-        <div className="w-full overflow-x-auto max-h-[68vh] overflow-y-auto">
+        <div ref={sheetScrollContainerRef} className="w-full overflow-x-auto max-h-[68vh] overflow-y-auto">
           <table className={`w-full border-collapse text-xs ${isSelecting ? 'select-none' : ''}`}>
             <thead className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
               <tr>
@@ -1245,14 +1371,22 @@ export default function StudentInfoSheet({
                     </th>
                   );
                 })}
-                <th className="px-1.5 py-2.5 text-center w-[42px] min-w-[42px]">
+                <th className="px-1.5 py-2.5 text-center w-[68px] min-w-[68px]">
                   <span className="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
+              {sheetVirtualizer.topSpacerHeight > 0 && (
+                <tr aria-hidden="true" style={{ height: sheetVirtualizer.topSpacerHeight }}>
+                  <td colSpan={SHEET_COLUMNS.length + 1} className="p-0 border-0" />
+                </tr>
+              )}
               {classStudents.length === 0 ? null : (
-                classStudents.map((stu, rowIdx) => {
+                classStudents
+                  .slice(sheetVirtualizer.startIndex, sheetVirtualizer.endIndex + 1)
+                  .map((stu, sliceIdx) => {
+                  const rowIdx = sheetVirtualizer.startIndex + sliceIdx;
                   const defaultPresent = getSheetCellDisplayValue(
                     stu,
                     'attendancePresent',
@@ -1697,21 +1831,37 @@ export default function StudentInfoSheet({
                         />
                       </td>
 
-                      {/* Delete Row */}
-                      <td className="p-0 text-center">
-                        <button
-                          type="button"
-                          aria-label={`Delete ${stu.name}`}
-                          title={`Delete ${stu.name}`}
-                          onClick={() => onDeleteStudent(stu.id)}
-                          className="inline-flex items-center justify-center w-8 h-8 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                      {/* Transcript & Delete Row */}
+                      <td className="p-0 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center justify-center gap-0.5">
+                          <button
+                            type="button"
+                            aria-label={`Transcript for ${stu.name}`}
+                            title={`Open Academic Transcript for ${stu.name}`}
+                            onClick={() => setTranscriptStudentId(stu.id)}
+                            className="inline-flex items-center justify-center w-7 h-8 text-slate-400 hover:text-blue-600 rounded transition-colors cursor-pointer"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete ${stu.name}`}
+                            title={`Delete ${stu.name}`}
+                            onClick={() => setConfirmDeleteStudent(stu)}
+                            className="inline-flex items-center justify-center w-7 h-8 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
                 })
+              )}
+              {sheetVirtualizer.bottomSpacerHeight > 0 && (
+                <tr aria-hidden="true" style={{ height: sheetVirtualizer.bottomSpacerHeight }}>
+                  <td colSpan={SHEET_COLUMNS.length + 1} className="p-0 border-0" />
+                </tr>
               )}
             </tbody>
           </table>
@@ -1765,6 +1915,87 @@ export default function StudentInfoSheet({
           defaultOutOf={bulkOutOf || '31'}
           onImport={handleBulkModalImport}
         />
+      )}
+
+      {isBulkPhotosOpen && (
+        <BulkStudentPhotoModal
+          open={isBulkPhotosOpen}
+          onClose={() => setIsBulkPhotosOpen(false)}
+          classLabel={formatClassGradeShortLabel(classes, classDef.section)}
+          students={classAllStudents}
+          onApplyStudentPhotos={(patchesByStudentId) => {
+            if (onUpdateStudentsBatch) {
+              onUpdateStudentsBatch(patchesByStudentId);
+            } else {
+              for (const [stuId, patch] of Object.entries(patchesByStudentId)) {
+                onUpdateStudent(stuId, patch);
+              }
+            }
+          }}
+          showToast={showToast}
+        />
+      )}
+      {transcriptStudentId && (
+        <StudentDossierModal
+          studentId={transcriptStudentId}
+          onClose={() => setTranscriptStudentId(null)}
+          showToast={showToast}
+        />
+      )}
+      {isBulkAttendanceOpen && (
+        <BulkAttendanceCoScholasticModal
+          isOpen={isBulkAttendanceOpen}
+          onClose={() => setIsBulkAttendanceOpen(false)}
+          section={classDef.section}
+          gradeLabel={formatClassGradeShortLabel(classes, classDef.section)}
+          students={classAllStudents}
+          onSaved={onDataRefresh}
+          showToast={showToast}
+        />
+      )}
+      {confirmDeleteStudent && (
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteStudent(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm Remove Student"
+            className="bg-white border border-slate-200/90 rounded-2xl shadow-xl w-full max-w-sm p-5 space-y-4 animate-in zoom-in-95 duration-150"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Remove {confirmDeleteStudent.name}?
+              </h3>
+              <p className="text-xs text-slate-500">
+                Roll No. {confirmDeleteStudent.rollNo} in {formatClassGradeShortLabel(classes, classDef.section)}. This will permanently delete the student and all saved exam marks and remarks.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteStudent(null)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = confirmDeleteStudent.id;
+                  setConfirmDeleteStudent(null);
+                  onDeleteStudent(targetId);
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer"
+              >
+                Remove Student
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -1,7 +1,17 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { UserRole } from './auth';
-import { PersistedErpState } from './erp-persistence';
 import {
+  ExamRemarksStore,
+  PersistedErpState,
+  resolveLiveExamId,
+} from './erp-persistence';
+import {
+  ExamTemplateAssignmentMap,
+  ReportCardTemplateConfig,
+  sanitizeReportCardTemplate,
+} from './report-card-template';
+import {
+  ClassDefinition,
   ExamConfig,
   getEffectiveExamConfigForClass,
   isPtExam,
@@ -9,8 +19,10 @@ import {
   SubjectBreakdown,
 } from './report-card-types';
 import {
+  canUserEditExam,
   canUserEditSubjectInClass,
   isClassTeacherForSection,
+  resolveLiveCoScholasticExamIds,
   TeacherProfile,
 } from './teacher-permissions';
 
@@ -26,12 +38,13 @@ function resolveSubjectMaxMarks(
   examConfigs: Record<string, ExamConfig>,
   examId: string,
   section: string,
-  subjectName: string
+  subjectName: string,
+  classRegistry?: ClassDefinition[]
 ): number {
   const cfg = examConfigs[examId];
   const defaultMax = isPtExam(cfg?.code || examId) ? 25 : 100;
   if (!cfg) return defaultMax;
-  const effective = getEffectiveExamConfigForClass(cfg, section);
+  const effective = getEffectiveExamConfigForClass(cfg, section, classRegistry);
   const sub = effective.subjects.find(
     (s) => s.name.trim().toLowerCase() === subjectName.trim().toLowerCase()
   );
@@ -80,22 +93,36 @@ function sanitizeBreakdown(
   return cleaned;
 }
 
+export interface SanitizeErpStateOptions {
+  writeScope?: {
+    preserveUntouchedExams: boolean;
+    dirtyExamSet: Set<string>;
+  };
+}
+
 /**
- * Enforces role-based permissions, class-subject teacher mappings, Class Teacher view-only rules,
- * and strict mark bounds on incoming ERP state payloads so that tampered client requests or
- * DevTools scripts cannot inflate marks beyond maxMarks, inject scripts, or modify unmapped subjects/classes.
+ * Enforces role-based permissions, Admin-selected Live Exam locks, class-subject teacher mappings,
+ * Class Teacher view-only rules, and strict mark bounds on incoming ERP state payloads so that
+ * tampered client requests cannot inflate marks, alter archived exams, or modify unmapped subjects/classes.
  */
 export function sanitizeAndValidateErpState(
   incoming: PersistedErpState,
   existingServerState: PersistedErpState | null,
   role: UserRole,
   nowMs: number = Date.now(),
-  teacherProfile?: TeacherProfile | null
+  teacherProfile?: TeacherProfile | null,
+  options?: SanitizeErpStateOptions
 ): PersistedErpState {
   const isTeacher = role === 'teacher';
   const enforceTeacherScope = isTeacher && Boolean(teacherProfile) && Boolean(existingServerState);
   const canTeacherManageRosterInSection = (sec: string): boolean =>
     enforceTeacherScope && isClassTeacherForSection(sec, 'teacher', teacherProfile);
+  const dirtyExamSet = options?.writeScope?.dirtyExamSet ?? new Set<string>();
+  const preserveUntouchedExams = Boolean(
+    options?.writeScope?.preserveUntouchedExams && existingServerState
+  );
+  const isExamDirtyInScope = (examId: string): boolean =>
+    !preserveUntouchedExams || dirtyExamSet.has(examId);
 
   // Teachers cannot alter exam configurations or class definitions if server state exists
   const authoritativeExamConfigs: Record<string, ExamConfig> =
@@ -121,6 +148,48 @@ export function sanitizeAndValidateErpState(
     authoritativeExamConfigs[existingServerState.selectedExam]
       ? existingServerState.selectedExam
       : incomingExamId;
+
+  // Teachers can NEVER change liveExamId; Admin can update it to any valid configured exam
+  const existingExplicitLiveExam =
+    typeof existingServerState?.liveExamId === 'string' &&
+    existingServerState.liveExamId.trim().length > 0
+      ? existingServerState.liveExamId.trim()
+      : undefined;
+
+  const authoritativeLiveExamId = isTeacher && existingServerState
+    ? resolveLiveExamId({
+        liveExamId: existingExplicitLiveExam,
+        selectedExam: serverExamId,
+        examConfigs: authoritativeExamConfigs,
+      })
+    : resolveLiveExamId({
+        liveExamId: incoming.liveExamId || existingExplicitLiveExam,
+        selectedExam: serverExamId,
+        examConfigs: authoritativeExamConfigs,
+      });
+
+  const existingExplicitCoExams = Array.isArray(existingServerState?.liveCoScholasticExamIds)
+    ? existingServerState.liveCoScholasticExamIds
+    : undefined;
+  const incomingCoExams = Array.isArray(incoming.liveCoScholasticExamIds)
+    ? incoming.liveCoScholasticExamIds
+    : undefined;
+  const authoritativeLiveCoScholasticExamIds = isTeacher && existingServerState
+    ? existingExplicitCoExams
+    : incomingCoExams !== undefined
+      ? resolveLiveCoScholasticExamIds({
+          liveCoScholasticExamIds: incomingCoExams,
+          liveExamId: authoritativeLiveExamId,
+          examConfigs: authoritativeExamConfigs,
+        })
+      : existingExplicitCoExams;
+
+  // Enforce the live exam lock whenever server state exists (even for legacy states where liveExamId resolves from selectedExam)
+  const canEditExam = (examId: string): boolean => {
+    if (!isTeacher) return true;
+    if (!existingServerState) return true;
+    return canUserEditExam(examId, authoritativeLiveExamId, 'teacher');
+  };
 
   const serverSelectedClass =
     enforceTeacherScope && existingServerState?.selectedClass
@@ -161,9 +230,12 @@ export function sanitizeAndValidateErpState(
 
   // 1. Sanitize examMarksStore across all exams first
   const cleanExamMarksStore: PersistedErpState['examMarksStore'] = {};
-  if (enforceTeacherScope && existingServerState) {
+  if (existingServerState && (isTeacher || preserveUntouchedExams)) {
     if (existingServerState.examMarksStore) {
       for (const [exId, byStu] of Object.entries(existingServerState.examMarksStore)) {
+        if (!isTeacher && (!authoritativeExamConfigs[exId] || isExamDirtyInScope(exId))) {
+          continue;
+        }
         cleanExamMarksStore[exId] = {};
         for (const [stuId, marks] of Object.entries(byStu || {})) {
           cleanExamMarksStore[exId][stuId] = { ...marks };
@@ -172,13 +244,18 @@ export function sanitizeAndValidateErpState(
     }
     // Also ensure existingServerState.selectedExam marks from existingServerState.students are seeded
     const prevServerExam = existingServerState.selectedExam;
-    if (prevServerExam && Array.isArray(existingServerState.students)) {
+    if (
+      prevServerExam &&
+      Array.isArray(existingServerState.students) &&
+      (isTeacher ||
+        (Boolean(authoritativeExamConfigs[prevServerExam]) && !isExamDirtyInScope(prevServerExam)))
+    ) {
       if (!cleanExamMarksStore[prevServerExam]) cleanExamMarksStore[prevServerExam] = {};
       for (const existingStu of existingServerState.students) {
         if (!existingStu?.id) continue;
         cleanExamMarksStore[prevServerExam][existingStu.id] = {
-          ...(cleanExamMarksStore[prevServerExam][existingStu.id] || {}),
           ...(existingStu.marks || {}),
+          ...(cleanExamMarksStore[prevServerExam][existingStu.id] || {}),
         };
       }
     }
@@ -187,6 +264,7 @@ export function sanitizeAndValidateErpState(
   if (incoming.examMarksStore && typeof incoming.examMarksStore === 'object') {
     for (const [examId, byStudent] of Object.entries(incoming.examMarksStore)) {
       if (!byStudent || typeof byStudent !== 'object') continue;
+      if (!canEditExam(examId) || !isExamDirtyInScope(examId)) continue;
       if (!cleanExamMarksStore[examId]) cleanExamMarksStore[examId] = {};
       for (const [studentId, subjectMarks] of Object.entries(byStudent)) {
         if (!subjectMarks || typeof subjectMarks !== 'object') continue;
@@ -207,7 +285,8 @@ export function sanitizeAndValidateErpState(
             authoritativeExamConfigs,
             examId,
             section,
-            cleanSub
+            cleanSub,
+            authoritativeClasses
           );
           cleanExamMarksStore[examId][cleanStuId][cleanSub] =
             sanitizeMarkValue(markVal, maxMarks);
@@ -218,9 +297,12 @@ export function sanitizeAndValidateErpState(
 
   // 2. Sanitize examBreakdownsStore across all exams
   const cleanExamBreakdownsStore: PersistedErpState['examBreakdownsStore'] = {};
-  if (enforceTeacherScope && existingServerState) {
+  if (existingServerState && (isTeacher || preserveUntouchedExams)) {
     if (existingServerState.examBreakdownsStore) {
       for (const [exId, byStu] of Object.entries(existingServerState.examBreakdownsStore)) {
+        if (!isTeacher && (!authoritativeExamConfigs[exId] || isExamDirtyInScope(exId))) {
+          continue;
+        }
         cleanExamBreakdownsStore[exId] = {};
         for (const [stuId, bds] of Object.entries(byStu || {})) {
           cleanExamBreakdownsStore[exId][stuId] = { ...bds };
@@ -228,7 +310,12 @@ export function sanitizeAndValidateErpState(
       }
     }
     const prevServerExam = existingServerState.selectedExam;
-    if (prevServerExam && Array.isArray(existingServerState.students)) {
+    if (
+      prevServerExam &&
+      Array.isArray(existingServerState.students) &&
+      (isTeacher ||
+        (Boolean(authoritativeExamConfigs[prevServerExam]) && !isExamDirtyInScope(prevServerExam)))
+    ) {
       if (!cleanExamBreakdownsStore[prevServerExam]) {
         cleanExamBreakdownsStore[prevServerExam] = {};
       }
@@ -245,6 +332,7 @@ export function sanitizeAndValidateErpState(
   if (incoming.examBreakdownsStore && typeof incoming.examBreakdownsStore === 'object') {
     for (const [examId, byStudent] of Object.entries(incoming.examBreakdownsStore)) {
       if (!byStudent || typeof byStudent !== 'object') continue;
+      if (!canEditExam(examId) || !isExamDirtyInScope(examId)) continue;
       if (!cleanExamBreakdownsStore[examId]) cleanExamBreakdownsStore[examId] = {};
       for (const [studentId, subjectBds] of Object.entries(byStudent)) {
         if (!subjectBds || typeof subjectBds !== 'object') continue;
@@ -284,7 +372,8 @@ export function sanitizeAndValidateErpState(
             authoritativeExamConfigs,
             examId,
             section,
-            cleanSub
+            cleanSub,
+            authoritativeClasses
           );
           const cleanedBd = sanitizeBreakdown(bd, maxMarks);
           if (cleanedBd) {
@@ -297,94 +386,223 @@ export function sanitizeAndValidateErpState(
     }
   }
 
-  // 3. Merge incoming.students marks/breakdowns into cleanExamMarksStore[incomingExamId] & cleanExamBreakdownsStore[incomingExamId]
-  if (!cleanExamMarksStore[incomingExamId]) cleanExamMarksStore[incomingExamId] = {};
-  if (!cleanExamBreakdownsStore[incomingExamId]) cleanExamBreakdownsStore[incomingExamId] = {};
-
-  for (const st of sourceStudents) {
-    if (!st || typeof st !== 'object' || typeof st.id !== 'string') continue;
-    const cleanStuId = sanitizeText(st.id, 80);
-    const existingStu = existingStudentsById.get(st.id);
-    if (enforceTeacherScope && !existingStu && !canTeacherManageRosterInSection(st.section || '')) {
-      continue;
-    }
-    const section =
-      isTeacher && existingStu ? existingStu.section : sanitizeText(st.section, 60);
-
-    if (!cleanExamMarksStore[incomingExamId][cleanStuId]) {
-      cleanExamMarksStore[incomingExamId][cleanStuId] = {};
-    }
-    if (st.marks && typeof st.marks === 'object') {
-      for (const [subjectName, markVal] of Object.entries(st.marks)) {
-        const cleanSub = sanitizeText(subjectName, 60);
-        if (
-          enforceTeacherScope &&
-          !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
-        ) {
+  // 2b. Sanitize examRemarksStore across all exams (isolated per exam, locked for non-live exams for teachers)
+  const cleanExamRemarksStore: ExamRemarksStore = {};
+  if (existingServerState && (isTeacher || preserveUntouchedExams)) {
+    if (existingServerState.examRemarksStore) {
+      for (const [exId, byStu] of Object.entries(existingServerState.examRemarksStore)) {
+        if (!isTeacher && (!authoritativeExamConfigs[exId] || isExamDirtyInScope(exId))) {
           continue;
         }
-        const maxMarks = resolveSubjectMaxMarks(
-          authoritativeExamConfigs,
-          incomingExamId,
-          section,
-          cleanSub
-        );
-        cleanExamMarksStore[incomingExamId][cleanStuId][cleanSub] = sanitizeMarkValue(
-          markVal,
-          maxMarks
-        );
+        cleanExamRemarksStore[exId] = {};
+        for (const [stuId, remObj] of Object.entries(byStu || {})) {
+          cleanExamRemarksStore[exId][stuId] = {
+            customRemarks: remObj?.customRemarks,
+            subjectRemarks: remObj?.subjectRemarks ? { ...remObj.subjectRemarks } : {},
+          };
+        }
       }
     }
-
-    if (!cleanExamBreakdownsStore[incomingExamId][cleanStuId]) {
-      cleanExamBreakdownsStore[incomingExamId][cleanStuId] = {};
-    }
-    const incomingStuBds =
-      st.breakdowns && typeof st.breakdowns === 'object' ? st.breakdowns : {};
-    for (const existingSub of Object.keys(cleanExamBreakdownsStore[incomingExamId][cleanStuId])) {
-      if (
-        enforceTeacherScope &&
-        !canUserEditSubjectInClass(section, existingSub, 'teacher', teacherProfile)
-      ) {
-        continue;
+    const prevServerExam = existingServerState.selectedExam;
+    if (
+      prevServerExam &&
+      Array.isArray(existingServerState.students) &&
+      (isTeacher ||
+        (Boolean(authoritativeExamConfigs[prevServerExam]) && !isExamDirtyInScope(prevServerExam)))
+    ) {
+      if (!cleanExamRemarksStore[prevServerExam]) {
+        cleanExamRemarksStore[prevServerExam] = {};
       }
-      if (
-        !(existingSub in incomingStuBds) ||
-        cleanExamMarksStore[incomingExamId]?.[cleanStuId]?.[existingSub] === null
-      ) {
-        delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][existingSub];
-      }
-    }
-    if (st.breakdowns && typeof st.breakdowns === 'object') {
-      for (const [subjectName, bd] of Object.entries(st.breakdowns)) {
-        const cleanSub = sanitizeText(subjectName, 60);
-        if (
-          enforceTeacherScope &&
-          !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
-        ) {
-          continue;
-        }
-        if (cleanExamMarksStore[incomingExamId]?.[cleanStuId]?.[cleanSub] === null) {
-          delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub];
-          continue;
-        }
-        const maxMarks = resolveSubjectMaxMarks(
-          authoritativeExamConfigs,
-          incomingExamId,
-          section,
-          cleanSub
-        );
-        const sanitizedBd = sanitizeBreakdown(bd, maxMarks);
-        if (sanitizedBd) {
-          cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub] = sanitizedBd;
-        } else {
-          delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub];
-        }
+      for (const existingStu of existingServerState.students) {
+        if (!existingStu?.id) continue;
+        const existingEntry = cleanExamRemarksStore[prevServerExam][existingStu.id];
+        cleanExamRemarksStore[prevServerExam][existingStu.id] = {
+          customRemarks:
+            existingEntry?.customRemarks !== undefined
+              ? existingEntry.customRemarks
+              : existingStu.customRemarks,
+          subjectRemarks: {
+            ...(existingEntry?.subjectRemarks || {}),
+            ...(existingStu.subjectRemarks || {}),
+          },
+        };
       }
     }
   }
 
-  // 4. Construct sanitizedStudents whose .marks and .breakdowns correspond to serverExamId
+  if (incoming.examRemarksStore && typeof incoming.examRemarksStore === 'object') {
+    for (const [examId, byStudent] of Object.entries(incoming.examRemarksStore)) {
+      if (!byStudent || typeof byStudent !== 'object') continue;
+      if (!canEditExam(examId) || !isExamDirtyInScope(examId)) continue;
+      if (!cleanExamRemarksStore[examId]) cleanExamRemarksStore[examId] = {};
+      for (const [studentId, remObj] of Object.entries(byStudent)) {
+        if (!remObj || typeof remObj !== 'object') continue;
+        const cleanStuId = sanitizeText(studentId, 80);
+        const section = studentSectionMap.get(cleanStuId) || 'Diamond';
+        const existingEntry = cleanExamRemarksStore[examId][cleanStuId];
+        const nextSubRemarks: Record<string, string> =
+          isTeacher && existingEntry?.subjectRemarks
+            ? { ...existingEntry.subjectRemarks }
+            : {};
+
+        if (remObj.subjectRemarks && typeof remObj.subjectRemarks === 'object') {
+          for (const [subName, remVal] of Object.entries(remObj.subjectRemarks)) {
+            const cleanSub = sanitizeText(subName, 60);
+            if (
+              enforceTeacherScope &&
+              !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
+            ) {
+              continue;
+            }
+            if (typeof remVal === 'string') {
+              nextSubRemarks[cleanSub] = sanitizeText(remVal, 400);
+            }
+          }
+        }
+
+        const nextCustomRemarks =
+          isTeacher
+            ? existingEntry?.customRemarks
+            : typeof remObj.customRemarks === 'string'
+            ? sanitizeText(remObj.customRemarks, 500)
+            : existingEntry?.customRemarks;
+
+        cleanExamRemarksStore[examId][cleanStuId] = {
+          customRemarks: nextCustomRemarks,
+          subjectRemarks: nextSubRemarks,
+        };
+      }
+    }
+  }
+
+  // 3. Merge incoming.students marks/breakdowns/remarks into stores for incomingExamId (only if authorized to edit incomingExamId)
+  if (!cleanExamMarksStore[incomingExamId]) cleanExamMarksStore[incomingExamId] = {};
+  if (!cleanExamBreakdownsStore[incomingExamId]) cleanExamBreakdownsStore[incomingExamId] = {};
+  if (!cleanExamRemarksStore[incomingExamId]) cleanExamRemarksStore[incomingExamId] = {};
+
+  if (canEditExam(incomingExamId) && isExamDirtyInScope(incomingExamId)) {
+    for (const st of sourceStudents) {
+      if (!st || typeof st !== 'object' || typeof st.id !== 'string') continue;
+      const cleanStuId = sanitizeText(st.id, 80);
+      const existingStu = existingStudentsById.get(st.id);
+      if (enforceTeacherScope && !existingStu && !canTeacherManageRosterInSection(st.section || '')) {
+        continue;
+      }
+      const section =
+        isTeacher && existingStu ? existingStu.section : sanitizeText(st.section, 60);
+
+      if (!cleanExamMarksStore[incomingExamId][cleanStuId]) {
+        cleanExamMarksStore[incomingExamId][cleanStuId] = {};
+      }
+      if (st.marks && typeof st.marks === 'object') {
+        for (const [subjectName, markVal] of Object.entries(st.marks)) {
+          const cleanSub = sanitizeText(subjectName, 60);
+          if (
+            enforceTeacherScope &&
+            !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
+          ) {
+            continue;
+          }
+          const maxMarks = resolveSubjectMaxMarks(
+            authoritativeExamConfigs,
+            incomingExamId,
+            section,
+            cleanSub,
+            authoritativeClasses
+          );
+          cleanExamMarksStore[incomingExamId][cleanStuId][cleanSub] = sanitizeMarkValue(
+            markVal,
+            maxMarks
+          );
+        }
+      }
+
+      if (!cleanExamBreakdownsStore[incomingExamId][cleanStuId]) {
+        cleanExamBreakdownsStore[incomingExamId][cleanStuId] = {};
+      }
+      const incomingStuBds =
+        st.breakdowns && typeof st.breakdowns === 'object' ? st.breakdowns : {};
+      for (const existingSub of Object.keys(cleanExamBreakdownsStore[incomingExamId][cleanStuId])) {
+        if (
+          enforceTeacherScope &&
+          !canUserEditSubjectInClass(section, existingSub, 'teacher', teacherProfile)
+        ) {
+          continue;
+        }
+        if (
+          !(existingSub in incomingStuBds) ||
+          cleanExamMarksStore[incomingExamId]?.[cleanStuId]?.[existingSub] === null
+        ) {
+          delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][existingSub];
+        }
+      }
+      if (st.breakdowns && typeof st.breakdowns === 'object') {
+        for (const [subjectName, bd] of Object.entries(st.breakdowns)) {
+          const cleanSub = sanitizeText(subjectName, 60);
+          if (
+            enforceTeacherScope &&
+            !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
+          ) {
+            continue;
+          }
+          if (cleanExamMarksStore[incomingExamId]?.[cleanStuId]?.[cleanSub] === null) {
+            delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub];
+            continue;
+          }
+          const maxMarks = resolveSubjectMaxMarks(
+            authoritativeExamConfigs,
+            incomingExamId,
+            section,
+            cleanSub,
+            authoritativeClasses
+          );
+          const sanitizedBd = sanitizeBreakdown(bd, maxMarks);
+          if (sanitizedBd) {
+            cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub] = sanitizedBd;
+          } else {
+            delete cleanExamBreakdownsStore[incomingExamId][cleanStuId][cleanSub];
+          }
+        }
+      }
+
+      const existingRemEntry = cleanExamRemarksStore[incomingExamId][cleanStuId];
+      const mergedSubRem: Record<string, string> =
+        isTeacher && existingRemEntry?.subjectRemarks
+          ? { ...existingRemEntry.subjectRemarks }
+          : existingRemEntry?.subjectRemarks
+          ? { ...existingRemEntry.subjectRemarks }
+          : {};
+      if (st.subjectRemarks && typeof st.subjectRemarks === 'object') {
+        for (const [subName, rem] of Object.entries(st.subjectRemarks)) {
+          const cleanSub = sanitizeText(subName, 60);
+          if (
+            enforceTeacherScope &&
+            !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
+          ) {
+            continue;
+          }
+          if (typeof rem === 'string') {
+            mergedSubRem[cleanSub] = sanitizeText(rem, 400);
+          }
+        }
+      }
+      const mergedCustomRem =
+        isTeacher
+          ? existingRemEntry?.customRemarks
+          : typeof st.customRemarks === 'string'
+          ? sanitizeText(st.customRemarks, 500)
+          : existingRemEntry?.customRemarks;
+
+      cleanExamRemarksStore[incomingExamId][cleanStuId] = {
+        customRemarks: mergedCustomRem,
+        subjectRemarks: mergedSubRem,
+      };
+    }
+  }
+
+  // 4. Construct sanitizedStudents whose .marks, .breakdowns, and remarks correspond to serverExamId
+  const canEditServerExam = canEditExam(serverExamId);
+  const preserveServerExamOnStudents = !isExamDirtyInScope(serverExamId);
   const sanitizedStudents: StudentReportRow[] = sourceStudents
     .filter((st) => {
       if (!st || typeof st !== 'object' || typeof st.id !== 'string') return false;
@@ -409,14 +627,19 @@ export function sanitizeAndValidateErpState(
       let cleanMarks: Record<string, number | 'AB' | null>;
       let cleanBreakdowns: Record<string, SubjectBreakdown>;
 
-      if (enforceTeacherScope && incomingExamId !== serverExamId) {
-        // Teacher edited a different exam than serverExamId: keep serverExamId's marks on student rows
+      if (
+        preserveServerExamOnStudents ||
+        ((enforceTeacherScope || isTeacher) &&
+          existingStu &&
+          (incomingExamId !== serverExamId || !canEditServerExam))
+      ) {
+        // Preserve authoritative serverExamId marks & breakdowns on student rows when exam is untouched or locked
         cleanMarks = {
-          ...(existingStu?.marks || {}),
+          ...(!isTeacher || existingStu ? existingStu?.marks || {} : {}),
           ...(cleanExamMarksStore[serverExamId]?.[cleanStuId] || {}),
         };
         cleanBreakdowns = {
-          ...(existingStu?.breakdowns || {}),
+          ...(!isTeacher || existingStu ? existingStu?.breakdowns || {} : {}),
           ...(cleanExamBreakdownsStore[serverExamId]?.[cleanStuId] || {}),
         };
       } else {
@@ -461,7 +684,8 @@ export function sanitizeAndValidateErpState(
               authoritativeExamConfigs,
               serverExamId,
               section,
-              cleanSub
+              cleanSub,
+              authoritativeClasses
             );
             const sanitizedBd = sanitizeBreakdown(bd, maxMarks);
             if (sanitizedBd) {
@@ -483,28 +707,42 @@ export function sanitizeAndValidateErpState(
         }
       }
 
-      const cleanSubjectRemarks: Record<string, string> =
-        enforceTeacherScope && existingStu?.subjectRemarks
-          ? { ...existingStu.subjectRemarks }
-          : {};
+      const storedServerRemarks = cleanExamRemarksStore[serverExamId]?.[cleanStuId];
+      let cleanSubjectRemarks: Record<string, string>;
+      if (
+        preserveServerExamOnStudents ||
+        (isTeacher && existingStu && (incomingExamId !== serverExamId || !canEditServerExam))
+      ) {
+        cleanSubjectRemarks = {
+          ...(existingStu?.subjectRemarks || {}),
+          ...(storedServerRemarks?.subjectRemarks || {}),
+        };
+      } else {
+        cleanSubjectRemarks =
+          enforceTeacherScope && existingStu?.subjectRemarks
+            ? { ...existingStu.subjectRemarks }
+            : {};
 
-      if (st.subjectRemarks && typeof st.subjectRemarks === 'object') {
-        for (const [subName, rem] of Object.entries(st.subjectRemarks)) {
-          const cleanSub = sanitizeText(subName, 60);
-          if (
-            enforceTeacherScope &&
-            !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
-          ) {
-            continue;
-          }
-          if (typeof rem === 'string') {
-            cleanSubjectRemarks[cleanSub] = sanitizeText(rem, 400);
+        if (st.subjectRemarks && typeof st.subjectRemarks === 'object') {
+          for (const [subName, rem] of Object.entries(st.subjectRemarks)) {
+            const cleanSub = sanitizeText(subName, 60);
+            if (
+              enforceTeacherScope &&
+              !canUserEditSubjectInClass(section, cleanSub, 'teacher', teacherProfile)
+            ) {
+              continue;
+            }
+            if (typeof rem === 'string') {
+              cleanSubjectRemarks[cleanSub] = sanitizeText(rem, 400);
+            }
           }
         }
       }
 
       const resolvedCustomRemarks =
-        enforceTeacherScope && existingStu
+        preserveServerExamOnStudents
+          ? storedServerRemarks?.customRemarks ?? existingStu?.customRemarks
+          : (enforceTeacherScope || isTeacher) && existingStu
           ? existingStu.customRemarks
           : typeof st.customRemarks === 'string'
           ? sanitizeText(st.customRemarks, 500)
@@ -513,7 +751,9 @@ export function sanitizeAndValidateErpState(
       const existingRemarksProp = (existingStu as { remarks?: string } | undefined)?.remarks;
       const incomingRemarksProp = (st as { remarks?: string }).remarks;
       const resolvedRemarksProp =
-        enforceTeacherScope && existingStu
+        preserveServerExamOnStudents
+          ? existingRemarksProp
+          : (enforceTeacherScope || isTeacher) && existingStu
           ? existingRemarksProp
           : typeof incomingRemarksProp === 'string'
           ? sanitizeText(incomingRemarksProp, 500)
@@ -561,6 +801,38 @@ export function sanitizeAndValidateErpState(
           : st.attendance
           ? sanitizeText(st.attendance, 30)
           : undefined,
+        photoUrl: lockIdentityToExisting
+          ? existingStu!.photoUrl
+          : typeof st.photoUrl === 'string' &&
+            (/^\/api\/assets\/[a-zA-Z0-9_-]{8,64}$/.test(st.photoUrl) ||
+              (st.photoUrl.startsWith('data:image/') && st.photoUrl.length <= 200000))
+          ? st.photoUrl
+          : undefined,
+        coScholastic: lockIdentityToExisting
+          ? existingStu!.coScholastic
+          : st.coScholastic && typeof st.coScholastic === 'object'
+          ? {
+              workEd: st.coScholastic.workEd ? sanitizeText(st.coScholastic.workEd, 40) : undefined,
+              artEd: st.coScholastic.artEd ? sanitizeText(st.coScholastic.artEd, 40) : undefined,
+              healthPe: st.coScholastic.healthPe ? sanitizeText(st.coScholastic.healthPe, 40) : undefined,
+              discipline: st.coScholastic.discipline ? sanitizeText(st.coScholastic.discipline, 40) : undefined,
+              thinkingSkills: st.coScholastic.thinkingSkills ? sanitizeText(st.coScholastic.thinkingSkills, 240) : undefined,
+              socialSkills: st.coScholastic.socialSkills ? sanitizeText(st.coScholastic.socialSkills, 240) : undefined,
+              emotionalSkills: st.coScholastic.emotionalSkills ? sanitizeText(st.coScholastic.emotionalSkills, 240) : undefined,
+              attitudeTeachers: st.coScholastic.attitudeTeachers ? sanitizeText(st.coScholastic.attitudeTeachers, 240) : undefined,
+              attitudeSchoolMates: st.coScholastic.attitudeSchoolMates ? sanitizeText(st.coScholastic.attitudeSchoolMates, 240) : undefined,
+              attitudeSchoolProgrammes: st.coScholastic.attitudeSchoolProgrammes ? sanitizeText(st.coScholastic.attitudeSchoolProgrammes, 240) : undefined,
+              attitudeEnvironment: st.coScholastic.attitudeEnvironment ? sanitizeText(st.coScholastic.attitudeEnvironment, 240) : undefined,
+              valueSystem: st.coScholastic.valueSystem ? sanitizeText(st.coScholastic.valueSystem, 240) : undefined,
+              workEdIndicator: st.coScholastic.workEdIndicator ? sanitizeText(st.coScholastic.workEdIndicator, 240) : undefined,
+              artEdIndicator: st.coScholastic.artEdIndicator ? sanitizeText(st.coScholastic.artEdIndicator, 240) : undefined,
+              literaryCreativeSkills: st.coScholastic.literaryCreativeSkills ? sanitizeText(st.coScholastic.literaryCreativeSkills, 240) : undefined,
+              scientificSkills: st.coScholastic.scientificSkills ? sanitizeText(st.coScholastic.scientificSkills, 240) : undefined,
+              aestheticPerformingArts: st.coScholastic.aestheticPerformingArts ? sanitizeText(st.coScholastic.aestheticPerformingArts, 240) : undefined,
+              sports: st.coScholastic.sports ? sanitizeText(st.coScholastic.sports, 240) : undefined,
+              yoga: st.coScholastic.yoga ? sanitizeText(st.coScholastic.yoga, 240) : undefined,
+            }
+          : undefined,
         customRemarks: resolvedCustomRemarks,
         ...(resolvedRemarksProp !== undefined ? { remarks: resolvedRemarksProp } : {}),
         marks: cleanMarks,
@@ -586,13 +858,45 @@ export function sanitizeAndValidateErpState(
           ...(existingStu.breakdowns || {}),
           ...(cleanExamBreakdownsStore[serverExamId]?.[existingStu.id] || {}),
         };
+        const restoredSubRem = {
+          ...(existingStu.subjectRemarks || {}),
+          ...(cleanExamRemarksStore[serverExamId]?.[existingStu.id]?.subjectRemarks || {}),
+        };
         sanitizedStudents.push({
           ...existingStu,
           marks: restoredMarks,
           breakdowns: restoredBds,
+          subjectRemarks: restoredSubRem,
         });
       }
     }
+  }
+
+  let authoritativeReportCardTemplates: ReportCardTemplateConfig[] | undefined =
+    existingServerState?.reportCardTemplates;
+  if (!isTeacher && Array.isArray(incoming.reportCardTemplates)) {
+    const cleaned = incoming.reportCardTemplates
+      .slice(0, 25)
+      .map((item) => sanitizeReportCardTemplate(item))
+      .filter((item): item is ReportCardTemplateConfig => Boolean(item));
+    authoritativeReportCardTemplates = cleaned;
+  }
+
+  let authoritativeExamTemplateAssignments: ExamTemplateAssignmentMap | undefined =
+    existingServerState?.examTemplateAssignments;
+  if (
+    !isTeacher &&
+    incoming.examTemplateAssignments &&
+    typeof incoming.examTemplateAssignments === 'object' &&
+    !Array.isArray(incoming.examTemplateAssignments)
+  ) {
+    const cleaned: ExamTemplateAssignmentMap = {};
+    Object.entries(incoming.examTemplateAssignments).forEach(([k, v]) => {
+      if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
+        cleaned[sanitizeText(k.trim(), 60)] = sanitizeText(v.trim(), 80);
+      }
+    });
+    authoritativeExamTemplateAssignments = cleaned;
   }
 
   return {
@@ -601,11 +905,22 @@ export function sanitizeAndValidateErpState(
     updatedAt: nowMs,
     selectedClass: serverSelectedClass,
     selectedExam: serverExamId,
+    liveExamId: authoritativeLiveExamId,
+    ...(Array.isArray(authoritativeLiveCoScholasticExamIds)
+      ? { liveCoScholasticExamIds: authoritativeLiveCoScholasticExamIds }
+      : {}),
     classes: authoritativeClasses,
     examConfigs: authoritativeExamConfigs,
     students: sanitizedStudents,
     examMarksStore: cleanExamMarksStore,
     examBreakdownsStore: cleanExamBreakdownsStore,
+    examRemarksStore: cleanExamRemarksStore,
+    ...(authoritativeReportCardTemplates !== undefined
+      ? { reportCardTemplates: authoritativeReportCardTemplates }
+      : {}),
+    ...(authoritativeExamTemplateAssignments !== undefined
+      ? { examTemplateAssignments: authoritativeExamTemplateAssignments }
+      : {}),
   };
 }
 
@@ -613,6 +928,7 @@ export function computeStateHmac(state: PersistedErpState, secret: string): stri
   const canonical = JSON.stringify({
     version: state.version,
     updatedAt: state.updatedAt,
+    liveExamId: state.liveExamId,
     classes: state.classes,
     examConfigs: state.examConfigs,
     students: state.students,

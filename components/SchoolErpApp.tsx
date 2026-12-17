@@ -1,56 +1,69 @@
 'use client';
 
-import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
-import * as XLSX from 'xlsx';
+import React, { useState, useMemo, useRef, useEffect, useCallback, useDeferredValue, startTransition } from 'react';
 import Image from 'next/image';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import ServerAssetImg from './ServerAssetImg';
+import AppSelfHealingBoundary from './AppSelfHealingBoundary';
+import ExamSafetyBanners from './ExamSafetyBanners';
+import { PWAInstallButton } from '@/components/PwaRuntimeUI';
+import type { MarksRowActions } from './MarksTableRows';
+import { useTableVirtualizer } from '@/lib/use-table-virtualizer';
+import {
+  fetchReportCardTemplates,
+  getLastSelectedStudentId,
+  prefetchErpState,
+  setCachedErpSnapshot,
+  setLastSelectedStudentId,
+} from '@/lib/erp-client-cache';
+import { applyIncomingSseDeltas } from '@/lib/erp-delta-apply-client';
+import {
+  CustomRemarkPreset,
+  RemarkPresetScope,
+} from '@/lib/remark-presets';
+import {
+  BACKUP_SNOOZE_DATE_STORAGE_KEY,
+  LAST_BACKUP_DATE_STORAGE_KEY,
+  markBackupCompletedToday,
+  mergePendingMarkDeltas,
+  shouldShowDailyBackupReminder,
+  snoozeBackupReminderToday,
+} from '@/lib/exam-safety-helpers';
+import {
+  buildOfflineAccountKey,
+  clearOfflineQueuedDeltas,
+  enqueueOfflineDeltas,
+  loadOfflineQueuedDeltas,
+  registerOfflineBackgroundSync,
+  saveOfflineQueuedDeltas,
+} from '@/lib/offline-marks-queue';
 import {
   Upload,
   Download,
   FileSpreadsheet,
   FileText,
   Printer,
-  Archive,
-  Plus,
   Trash2,
   CheckCircle2,
   Search,
   X,
-  Database,
-  ArrowUpDown,
-  ArrowUp,
-  ArrowDown,
   RefreshCw,
-  ExternalLink,
-  ChevronLeft,
-  ChevronRight,
-  ChevronDown,
-  AlertCircle,
-  BarChart3,
   Settings,
-  Info,
   Award,
   Check,
-  UserCheck,
   BookOpen,
-  QrCode,
-  ZoomIn,
-  ZoomOut,
-  Maximize2,
   Edit2,
   Filter,
   Layers,
   Copy,
-  MousePointer,
   Keyboard,
-  HelpCircle,
-  Undo2,
-  Redo2,
   Users,
-  TrendingUp,
-  Trophy,
-  GraduationCap,
   MessageSquareText,
   LogOut,
+  Lock,
+  Paintbrush,
+  BarChart3,
 } from 'lucide-react';
 import {
   StudentReportRow,
@@ -58,11 +71,7 @@ import {
   ExamInfo,
   computeClassResults,
   ComputedStudentResult,
-  SMART_REMARKS_PRESETS,
-  computeSubjectStatistics,
   ExamConfig,
-  TotalFormulaType,
-  computeGrade,
   SubjectBreakdown,
   generateDefaultBreakdown,
   computeSubjectTotalFromBreakdown,
@@ -70,93 +79,67 @@ import {
   InternalComponentConfig,
   getDefaultSubjectComponents,
   getEffectiveExamConfigForClass,
-  getClassGradeFromSection,
   syncBreakdownWithTotal,
-  mergePulledStudentsWithRoster,
   PT_EXAM_SUBJECT_NAMES,
-  PT_EXAM_CLASS9_SUBJECT_NAMES,
-  REPORT_CARD_GRADING_SYSTEM,
   isPtExam,
   hasCsInPtExam,
-  getPtExamHeading,
-  getPtSubjectDisplayName,
-  formatPtPercentage,
   getStudentPtProfile,
   ClassDefinition,
-  SVA_SCHOOL_HOUSES,
+  SaCoScholasticIndicatorKey,
 } from '@/lib/report-card-types';
 import CustomSelect from '@/components/CustomSelect';
 import {
-  getDefaultSubjectRemark,
-  getDefaultClassTeacherRemark,
   updateStudentClassRemark,
   updateStudentSubjectRemark,
-  applyAutoRemarksToStudents,
   computeDragScrollLeft,
-  SUBJECT_REMARK_PRESETS,
-  CLASS_TEACHER_REMARK_PRESETS,
 } from '@/lib/remarks-utils';
-import AdminConfigPanel from '@/components/AdminConfigPanel';
-import TotalCalculationFormulaCard from '@/components/TotalCalculationFormulaCard';
 import {
-  downloadSinglePDF,
-  downloadAllPDFsAsZip,
-  downloadAllReportCardsSinglePDF,
-} from '@/lib/fast-pdf';
-import {
-  GasSyncService,
-  getStoredGasUrl,
-  LOCKED_SPREADSHEET_ID,
-} from '@/lib/gas-sync';
-import { MarkDeltaItem } from '@/lib/marks-delta';
-import { testFirestoreConnection } from '@/lib/firestore-erp';
+  isSafeDisplayImageUrl,
+  uploadDataUrlImageToServer,
+} from '@/lib/asset-client';
+import { buildDiffMarkDeltasForStudents, MarkDeltaItem } from '@/lib/marks-delta-shared';
 import {
   SVA_STORAGE_KEYS,
   ExamMarksStore,
   ExamBreakdownsStore,
+  ExamRemarksStore,
   PersistedErpState,
   createDefaultErpState,
-  parseStoredErpState,
-  pickAuthoritativeState,
+  resolveLiveExamId,
   switchExamState,
   parseSpreadsheetMarkInput,
-  migrateRenamedSubjectInStudents,
   removeStudentFromErpStores,
   getSectionNames,
   getGradeForSection,
   formatClassGradeShortLabel,
-  addClassDefinition,
-  updateClassDefinition,
-  deleteClassDefinition,
   parseAttendanceParts,
   formatAttendanceParts,
   createStudentRecord,
 } from '@/lib/erp-persistence';
-import { parseImportedSpreadsheetRows } from '@/lib/excel-import';
-import { copyToClipboard } from '@/lib/utils';
-import { ALL_SVA_STUDENTS, SVA_ALL_CLASSES, SvaClassName } from '@/lib/sva-students-data';
 import {
-  downloadReferenceFormatExcel,
-  downloadConsolidatedFormatExcel,
+  collectChangedExamIdsForSnapshot,
+  haveErpSnapshotDataChanged,
+} from '@/lib/erp-state-guard';
+import {
   orderSubjectsForConsolidated,
   resolveSubjectComponentsForExport,
-  formatComponentColumnHeader,
-  computeCbseGrade,
-} from '@/lib/excel-export';
-import ReferenceSheetPreviewCard from '@/components/ReferenceSheetPreviewCard';
-import StudentInfoSheet from '@/components/StudentInfoSheet';
+} from '@/lib/excel-export-helpers';
 import type { BulkStudentCandidate } from '@/lib/student-bulk-import';
-import ImportMarksModal from '@/components/ImportMarksModal';
-import ClearMarksRemarksModal, {
-  ClearModalPreset,
-} from '@/components/ClearMarksRemarksModal';
+import type { ClearModalPreset } from '@/components/ClearMarksRemarksModal';
 import { applyClearErpData, ClearDataOptions } from '@/lib/erp-clear-data';
+import type { EditedMarkCellRecord } from '@/lib/db/adapter';
 import {
   getAdminAuthHeaders,
+  getStoredAdminToken,
   getStoredTeacherProfile,
+  recordClientAuditEvent,
+  reportSessionCloseBeacon,
   setStoredTeacherProfile,
 } from '@/lib/auth-client';
 import {
+  canUserEditCoScholasticExam,
+  canUserEditCoScholasticKey,
+  canUserEditExam,
   canUserEditSubjectInClass,
   canUserViewSection,
   didTeacherPermissionsChange,
@@ -166,12 +149,121 @@ import {
   getVisibleSectionsForUser,
   getVisibleSubjectsForClass,
   isClassTeacherForSection,
+  isCoScholasticSpecialist,
+  resolveInitialSpecialistExam,
   resolveInitialTeacherExam,
   resolveInitialTeacherSection,
+  resolveLiveCoScholasticExamIds,
   sectionsMatch,
   subjectsMatch,
   TeacherProfile,
 } from '@/lib/teacher-permissions';
+import type {
+  ExamTemplateAssignmentMap,
+  ReportCardTemplateConfig,
+} from '@/lib/report-card-template';
+import dynamic from 'next/dynamic';
+import { resilientImport } from '@/lib/resilient-dynamic';
+
+const OFFICIAL_TEMPLATE_ID_LITE = 'builtin-official';
+
+function resolveActiveTemplateForExamLite(params: {
+  examId: string;
+  templates?: ReportCardTemplateConfig[];
+  assignments?: ExamTemplateAssignmentMap;
+}): ReportCardTemplateConfig | null {
+  const { examId, templates, assignments } = params;
+  if (!assignments || !templates || templates.length === 0) return null;
+  const assignedId = assignments[examId] || assignments['*'];
+  if (!assignedId || assignedId === OFFICIAL_TEMPLATE_ID_LITE) return null;
+  return templates.find((t) => t.id === assignedId) || null;
+}
+
+const MarksEntryTabPanel = dynamic(
+  () => resilientImport(() => import('@/components/MarksEntryTabPanel')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="w-full min-h-[420px] flex items-center justify-center text-xs text-slate-400">
+        Loading Marks Grid…
+      </div>
+    ),
+  }
+);
+
+const AnalyticsTabPanel = dynamic(
+  () => resilientImport(() => import('@/components/AnalyticsTabPanel')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="w-full min-h-[420px] flex items-center justify-center text-xs text-slate-400">
+        Loading Class Analytics…
+      </div>
+    ),
+  }
+);
+
+const ReportCardsTabPanel = dynamic(
+  () => resilientImport(() => import('@/components/ReportCardsTabPanel')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="w-full min-h-[420px] flex items-center justify-center text-xs text-slate-400">
+        Loading Report Cards…
+      </div>
+    ),
+  }
+);
+
+const RemarksTabPanel = dynamic(
+  () => resilientImport(() => import('@/components/RemarksTabPanel')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="w-full min-h-[420px] flex items-center justify-center text-xs text-slate-400">
+        Loading Remarks Ledger…
+      </div>
+    ),
+  }
+);
+const ExportMarksTabPanel = dynamic(
+  () => resilientImport(() => import('@/components/ExportMarksTabPanel')),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="w-full min-h-[420px] flex items-center justify-center text-xs text-slate-400">
+        Loading Export Hub…
+      </div>
+    ),
+  }
+);
+const StudentInfoSheet = dynamic(
+  () => resilientImport(() => import('@/components/StudentInfoSheet')),
+  {
+    ssr: false,
+    loading: () => <div className="w-full min-h-[420px]" aria-hidden="true" />,
+  }
+);
+const ImportMarksModal = dynamic(
+  () => resilientImport(() => import('@/components/ImportMarksModal')),
+  { ssr: false }
+);
+const ClearMarksRemarksModal = dynamic(
+  () => resilientImport(() => import('@/components/ClearMarksRemarksModal')),
+  { ssr: false }
+);
+const EditStudentModal = dynamic(
+  () => resilientImport(() => import('@/components/EditStudentModal')),
+  { ssr: false }
+);
+const KeyboardShortcutsModal = dynamic(
+  () => resilientImport(() => import('@/components/KeyboardShortcutsModal')),
+  { ssr: false }
+);
+const InternalAssessmentModal = dynamic(
+  () => resilientImport(() => import('@/components/InternalAssessmentModal')),
+  { ssr: false }
+);
 
 // Official School Crest Logo
 const SCHOOL_LOGO_SRC = '/school_logo.png';
@@ -183,6 +275,8 @@ const SVA_EXAM_INFO: ExamInfo = {
   affiliationNo: '1131575',
   udiseNo: '2724100374',
   schoolEmail: 'principal@saraswatividya.academy',
+  schoolMobile: '+91 8655706526 / 022 41770000',
+  supportEmail: 'support@saraswatividya.academy',
   examName: 'Annual Examination',
   academicSession: '2025-2026',
   principalName: 'Dr. Ramesh Chandra Sharma',
@@ -262,60 +356,14 @@ const INITIAL_EXAM_CONFIGS: Record<string, ExamConfig> = {
   },
 };
 
-function sanitizePtExamConfigs(configs: Record<string, ExamConfig>): Record<string, ExamConfig> {
-  const cleaned: Record<string, ExamConfig> = {};
-  Object.entries(configs).forEach(([key, cfg]) => {
-    if (isPtExam(cfg.code || key)) {
-      const filteredSubjects = (cfg.subjects || [])
-        .filter((s) => {
-          const lower = s.name.trim().toLowerCase();
-          return lower !== 'computer science' && lower !== 'cs';
-        })
-        .map((s) => {
-          const max = s.maxMarks || 25;
-          const pass = s.passMarks || Math.round(max * 0.33);
-          return {
-            ...s,
-            maxMarks: max,
-            passMarks: pass,
-          };
-        });
-      const baseMax = filteredSubjects[0]?.maxMarks || 25;
-      let nextOverrides = cfg.classOverrides ? { ...cfg.classOverrides } : undefined;
-      if (nextOverrides) {
-        // Remove legacy hardcoded Class 9 / Ruby / Diamond 25m overrides that conflict with base subjects
-        ['Class 9', 'Ruby', 'Diamond'].forEach((clsKey) => {
-          const ov = nextOverrides?.[clsKey];
-          if (ov?.subjects && ov.subjects.every((s) => s.maxMarks === 25) && baseMax !== 25) {
-            delete nextOverrides![clsKey];
-          } else if (
-            ov &&
-            Object.keys(ov).length === 1 &&
-            ov.subjects &&
-            ov.subjects.length === 7 &&
-            ov.subjects.every((s) => s.maxMarks === baseMax)
-          ) {
-            delete nextOverrides![clsKey];
-          }
-        });
-        if (Object.keys(nextOverrides).length === 0) {
-          nextOverrides = undefined;
-        }
-      }
-      cleaned[key] = {
-        ...cfg,
-        subjects:
-          filteredSubjects.length > 0 ? filteredSubjects : SVA_PT_SUBJECTS.map((s) => ({ ...s })),
-        classOverrides: nextOverrides,
-      };
-    } else {
-      cleaned[key] = cfg;
-    }
-  });
-  return cleaned;
-}
-
-type ActiveTab = 'spreadsheet' | 'class' | 'remarks' | 'reportcards' | 'export' | 'admin';
+type ActiveTab =
+  | 'spreadsheet'
+  | 'class'
+  | 'remarks'
+  | 'analytics'
+  | 'reportcards'
+  | 'export'
+  | 'admin';
 type FilterStatus = 'all' | 'passed' | 'review';
 type SortField = 'rollNo' | 'name' | 'section' | 'total' | 'percentage' | 'rank' | string;
 
@@ -343,17 +391,6 @@ const getDefaultClassNumberForSection = (sec: string): string => {
   return 'Class 6';
 };
 
-const getDefaultClassGradeLabel = (clsName: string): string => {
-  if (clsName === 'Sparkle' || clsName === 'Twinkle') return `6 ${clsName}`;
-  if (clsName === 'Topaz' || clsName === 'Jade') return `7 ${clsName}`;
-  if (clsName === 'Garnet' || clsName === 'Emerald') return `8 ${clsName}`;
-  if (clsName === 'Ruby' || clsName === 'Diamond') return `9 ${clsName}`;
-  if (clsName.startsWith('Class ')) {
-    return clsName.replace('Class ', '');
-  }
-  return clsName;
-};
-
 const getSubjectHeaderLabel = (subName: string): string => {
   if (subName === 'Mathematics' || subName === 'Maths') return 'Maths';
   if (subName === 'Social Science') return 'SS';
@@ -361,171 +398,23 @@ const getSubjectHeaderLabel = (subName: string): string => {
   return subName;
 };
 
-interface InternalAssessmentModalProps {
-  data: {
-    student: StudentReportRow;
-    subjectName: string;
-  };
-  selectedExam: string;
-  components?: InternalComponentConfig[];
-  onClose: () => void;
-  onSave: (studentId: string, subjectName: string, updatedBd: SubjectBreakdown) => void;
-}
-
-function InternalAssessmentModal({
-  data,
-  selectedExam,
-  components,
-  onClose,
-  onSave,
-}: InternalAssessmentModalProps) {
-  const { student, subjectName } = data;
-  const activeComponents =
-    components && components.length > 0
-      ? components
-      : getDefaultSubjectComponents(subjectName, selectedExam);
-  const totalMaxMarks = activeComponents.reduce((sum, c) => sum + (c.maxMarks || 0), 0);
-  const currentBd =
-    student.breakdowns?.[subjectName] ||
-    generateDefaultBreakdown(student.marks[subjectName], subjectName, student.section);
-
-  return (
-    <div
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
-    >
-      <div className="bg-white border border-slate-200/90 rounded-xl shadow-xl w-full max-w-md overflow-hidden p-5 flex flex-col gap-4 animate-in zoom-in-95 duration-150 relative">
-        <div className="flex items-start justify-between pb-3 border-b border-slate-200/80">
-          <div>
-            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
-              Internal + Main Exam Breakdown · {selectedExam}
-            </div>
-            <h3 className="text-base font-semibold text-slate-900 mt-0.5">
-              {student.name} · {subjectName}
-            </h3>
-            <p className="text-xs text-slate-500">
-              Roll {student.rollNo} · {getDefaultClassGradeLabel(student.section)}
-            </p>
-          </div>
-          <button
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const formData = new FormData(e.currentTarget);
-            const parseField = (val: string, max: number): number | 'AB' | null => {
-              const t = (val || '').trim();
-              if (t === '') return null;
-              if (t.toUpperCase() === 'AB' || t.toUpperCase() === 'A') return 'AB';
-              const num = parseFloat(t);
-              return isNaN(num) ? null : Math.min(max, Math.max(0, num));
-            };
-            const updated: SubjectBreakdown = { ...currentBd };
-            activeComponents.forEach((comp) => {
-              const parsed = parseField(
-                (formData.get(comp.key) as string) ?? '',
-                comp.maxMarks
-              );
-              if (parsed === null) {
-                delete updated[comp.key];
-              } else {
-                updated[comp.key] = parsed;
-              }
-            });
-            const hasInternalSubKeys = activeComponents.some((c) =>
-              ['penPaper', 'multipleAssessment', 'subjectEnrichment', 'portfolio'].includes(c.key)
-            );
-            if (hasInternalSubKeys && !activeComponents.some((c) => c.key === 'internalMarks')) {
-              const subVals = [
-                updated.penPaper,
-                updated.multipleAssessment,
-                updated.subjectEnrichment,
-                updated.portfolio,
-              ];
-              if (subVals.every((v) => v === undefined || v === null)) {
-                delete updated.internalMarks;
-              } else if (subVals.every((v) => v === 'AB')) {
-                updated.internalMarks = 'AB';
-              } else {
-                updated.internalMarks = subVals.reduce<number>(
-                  (sum, v) => sum + (typeof v === 'number' ? v : 0),
-                  0
-                );
-              }
-            }
-            onSave(student.id, subjectName, updated);
-          }}
-          className="space-y-3.5"
-        >
-          <div className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg text-xs text-slate-700">
-            <span className="font-medium text-slate-900">{subjectName} ({selectedExam}) Blueprint:</span>{' '}
-            {activeComponents.map((c) => `${c.label} (${c.maxMarks})`).join(' + ')} ={' '}
-            <strong className="font-semibold text-slate-900">Total {totalMaxMarks} Marks</strong>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
-            {activeComponents.map((comp) => {
-              const rawDefault = currentBd[comp.key];
-              const fallbackVal =
-                rawDefault !== undefined && rawDefault !== null
-                  ? rawDefault
-                  : '';
-              return (
-                <div
-                  key={comp.key}
-                  className={`space-y-1 ${
-                    comp.isMainExam && activeComponents.length % 2 === 1
-                      ? 'col-span-2 pt-1 border-t border-slate-100'
-                      : ''
-                  }`}
-                >
-                  <label className="font-medium text-slate-700 flex justify-between">
-                    <span>
-                      {comp.label}
-                      {comp.linkedExamId ? ` (Linked: ${comp.linkedExamId})` : ''}
-                    </span>
-                    <span className="text-slate-400 font-mono text-[11px]">Max {comp.maxMarks}</span>
-                  </label>
-                  <input
-                    type="text"
-                    name={comp.key}
-                    defaultValue={fallbackVal}
-                    className={`w-full px-2.5 py-1.5 border border-slate-200 rounded-lg font-mono text-slate-900 focus:outline-none focus:border-slate-900 bg-white text-xs ${
-                      comp.isMainExam ? 'font-semibold text-sm' : ''
-                    }`}
-                  />
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200/80">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-3.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors cursor-pointer"
-            >
-              Save Marks (Total {totalMaxMarks})
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
+function getWorkspaceTabPath(tab: ActiveTab): string {
+  switch (tab) {
+    case 'class':
+      return '/class';
+    case 'remarks':
+      return '/remarks';
+    case 'analytics':
+      return '/analytics';
+    case 'reportcards':
+      return '/report-cards';
+    case 'export':
+      return '/export';
+    case 'admin':
+      return '/settings';
+    default:
+      return '/';
+  }
 }
 
 export default function SchoolErpPage({
@@ -533,15 +422,77 @@ export default function SchoolErpPage({
   username = '',
   initialTeacherProfile = null,
   initialErpState = null,
+  initialTab = 'spreadsheet',
   onLogout,
 }: {
   userRole?: 'admin' | 'teacher';
   username?: string;
   initialTeacherProfile?: TeacherProfile | null;
   initialErpState?: PersistedErpState | null;
+  initialTab?: ActiveTab;
   onLogout?: () => void;
 } = {}) {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('spreadsheet');
+  const router = useRouter();
+  const [activeTab, setActiveTabState] = useState<ActiveTab>(() => {
+    if (typeof window !== 'undefined') {
+      const qTab = new URLSearchParams(window.location.search).get('tab');
+      if (
+        qTab === 'spreadsheet' ||
+        qTab === 'remarks' ||
+        qTab === 'analytics' ||
+        qTab === 'reportcards' ||
+        qTab === 'export' ||
+        qTab === 'class'
+      ) {
+        return qTab;
+      }
+    }
+    return initialTab;
+  });
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  const flushBeforeNavigateRef = useRef<(() => void) | null>(null);
+
+  // Sync active tab in 0ms when navigating between persistent /(workspace) routes
+  useEffect(() => {
+    if (activeTabRef.current !== initialTab) {
+      activeTabRef.current = initialTab;
+      startTransition(() => {
+        setActiveTabState(initialTab);
+      });
+    }
+  }, [initialTab]);
+
+  // Navigate between workspace tabs as dedicated Next.js pages
+  const setActiveTab = useCallback(
+    (nextTab: ActiveTab, options?: { studentId?: string }) => {
+      if (
+        userRole === 'teacher' &&
+        isCoScholasticSpecialist(teacherProfileRef.current) &&
+        nextTab !== 'remarks'
+      ) {
+        return;
+      }
+      if (options?.studentId) {
+        setLastSelectedStudentId(options.studentId);
+      }
+      flushBeforeNavigateRef.current?.();
+      const targetPath = getWorkspaceTabPath(nextTab);
+      const url =
+        nextTab === 'reportcards' && options?.studentId
+          ? `${targetPath}?student=${encodeURIComponent(options.studentId)}`
+          : targetPath;
+      if (activeTabRef.current === nextTab && !options?.studentId) return;
+      activeTabRef.current = nextTab;
+      setActiveTabState(nextTab);
+      startTransition(() => {
+        router.push(url);
+      });
+    },
+    [router, userRole]
+  );
+
+  // Keep navigation lazy and on-demand so sibling routes never race with chunk compilation.
+
   const [teacherProfile, setTeacherProfile] = useState<TeacherProfile | null>(
     () => initialTeacherProfile ?? getStoredTeacherProfile()
   );
@@ -552,12 +503,23 @@ export default function SchoolErpPage({
     onLogoutRef.current = onLogout;
   }, [teacherProfile, onLogout]);
 
-  // Deterministic SSR-safe default seed state (hydrated from localStorage + backend API after mount so saved data is NEVER overwritten)
+  const isSpecialistTeacher =
+    userRole === 'teacher' && isCoScholasticSpecialist(teacherProfile);
+
+  useEffect(() => {
+    if (isSpecialistTeacher && initialTab !== 'remarks') {
+      activeTabRef.current = 'remarks';
+      setActiveTabState('remarks');
+      router.replace('/remarks');
+    }
+  }, [isSpecialistTeacher, initialTab, router]);
+
+  // Lightweight SSR-safe structural fallback (seed roster is lazy-loaded only on an uninitialized blank DB)
   const defaultErpState = useMemo(
     () =>
       createDefaultErpState(
         INITIAL_EXAM_CONFIGS,
-        ALL_SVA_STUDENTS,
+        [],
         getDefaultClassNumberForSection
       ),
     []
@@ -573,29 +535,49 @@ export default function SchoolErpPage({
         ? initialErpState.classes
         : defaultErpState.classes;
     const effectiveProfile = initialTeacherProfile ?? teacherProfile;
+    const resolvedLiveExamId = resolveLiveExamId({
+      liveExamId: initialErpState.liveExamId,
+      selectedExam: initialErpState.selectedExam,
+      examConfigs: initialErpState.examConfigs,
+    });
+    const resolvedLiveCoScholasticExamIds = Array.isArray(
+      initialErpState.liveCoScholasticExamIds
+    )
+      ? initialErpState.liveCoScholasticExamIds
+      : undefined;
     let effectiveExam = initialErpState.selectedExam;
     if (userRole === 'teacher') {
-      const examIds = Object.keys(initialErpState.examConfigs || {});
-      const bestExam = resolveInitialTeacherExam({
-        preferredExam: initialErpState.selectedExam,
-        examIds,
-        allSections: getSectionNames(resolvedClasses),
-        profile: effectiveProfile,
-        getSubjectsForExamAndSection: (exId, sec) => {
-          const rawCfg = initialErpState.examConfigs?.[exId];
-          if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
-          const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
-          const subs =
-            isPtExam(rawCfg.code || exId) && !hasCsInPtExam(sec)
-              ? eff.subjects.filter((s) => {
-                  const lower = s.name.trim().toLowerCase();
-                  return lower !== 'computer science' && lower !== 'cs';
-                })
-              : eff.subjects;
-          return subs.map((s) => s.name);
-        },
-      });
-      if (bestExam) effectiveExam = bestExam;
+      if (isCoScholasticSpecialist(effectiveProfile)) {
+        effectiveExam = resolveInitialSpecialistExam({
+          preferredExam: initialErpState.selectedExam,
+          liveExamId: resolvedLiveExamId,
+          liveCoScholasticExamIds: resolvedLiveCoScholasticExamIds,
+          examConfigs: initialErpState.examConfigs,
+        });
+      } else {
+        const examIds = Object.keys(initialErpState.examConfigs || {});
+        const bestExam = resolveInitialTeacherExam({
+          preferredExam: resolvedLiveExamId,
+          examIds,
+          allSections: getSectionNames(resolvedClasses),
+          profile: effectiveProfile,
+          getSubjectsForExamAndSection: (exId, sec) => {
+            const rawCfg = initialErpState.examConfigs?.[exId];
+            if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
+            const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
+            const subs =
+              isPtExam(rawCfg.code || exId) &&
+              !hasCsInPtExam(sec, getGradeForSection(resolvedClasses, sec))
+                ? eff.subjects.filter((s) => {
+                    const lower = s.name.trim().toLowerCase();
+                    return lower !== 'computer science' && lower !== 'cs';
+                  })
+                : eff.subjects;
+            return subs.map((s) => s.name);
+          },
+        });
+        if (bestExam) effectiveExam = bestExam;
+      }
     }
     const switched = switchExamState({
       students: initialErpState.students,
@@ -605,6 +587,7 @@ export default function SchoolErpPage({
       initialConfigs: INITIAL_EXAM_CONFIGS,
       examMarksStore: initialErpState.examMarksStore,
       examBreakdownsStore: initialErpState.examBreakdownsStore,
+      examRemarksStore: initialErpState.examRemarksStore,
     });
     const resolvedExamCfg =
       initialErpState.examConfigs?.[effectiveExam] || defaultErpState.examConfigs['SA-1'];
@@ -642,11 +625,16 @@ export default function SchoolErpPage({
     return {
       ...initialErpState,
       selectedExam: effectiveExam,
+      liveExamId: resolvedLiveExamId,
+      ...(resolvedLiveCoScholasticExamIds !== undefined
+        ? { liveCoScholasticExamIds: resolvedLiveCoScholasticExamIds }
+        : {}),
       selectedClass: effectiveSelectedClass,
       classes: resolvedClasses,
       students: syncedStudents,
       examMarksStore: switched.nextMarksStore,
       examBreakdownsStore: switched.nextBreakdownsStore,
+      examRemarksStore: switched.nextRemarksStore,
     };
   }, [initialErpState, defaultErpState, userRole, initialTeacherProfile, teacherProfile]);
 
@@ -655,38 +643,78 @@ export default function SchoolErpPage({
     Boolean(initialErpState?.initialized)
   );
   const stateUpdatedAtRef = useRef<number>(initialPreparedState.updatedAt || 0);
+  const serverBaseUpdatedAtRef = useRef<number>(
+    initialErpState?.initialized ? initialPreparedState.updatedAt || 0 : 0
+  );
+  const pendingDirtyExamsRef = useRef<Set<string>>(new Set());
+  const pendingForceOverwriteRef = useRef<boolean>(false);
   const serverSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBackendSavesRef = useRef<Set<Promise<void>>>(new Set());
   const pendingDeltasCountRef = useRef<number>(0);
+  const failedSaveDeltasRef = useRef<MarkDeltaItem[]>([]);
+  const hasFailedFullSaveRef = useRef<boolean>(false);
+  const isRetryingSavesRef = useRef<boolean>(false);
   const skipNextFullBackendPostRef = useRef<boolean>(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const offlineAccountKey = useMemo(
+    () => buildOfflineAccountKey(userRole, username),
+    [userRole, username]
+  );
+  const hasRehydratedOfflineQueueRef = useRef<boolean>(false);
+  const [isOffline, setIsOffline] = useState<boolean>(false);
+  const [unsavedChangesCount, setUnsavedChangesCount] = useState<number>(0);
+  const [queuedOfflineDeltas, setQueuedOfflineDeltas] = useState<MarkDeltaItem[]>([]);
+  const [isRetryingSaves, setIsRetryingSaves] = useState<boolean>(false);
+  const [lastBackupDate, setLastBackupDate] = useState<string | null>(null);
+  const [showBackupReminder, setShowBackupReminder] = useState<boolean>(false);
+  const [isDownloadingFullBackup, setIsDownloadingFullBackup] = useState<boolean>(false);
+  const [isDownloadingExcelBackup, setIsDownloadingExcelBackup] = useState<boolean>(false);
+  const [customRemarkPresets, setCustomRemarkPresets] = useState<CustomRemarkPreset[]>([]);
+  const [isRemarkPresetsModalOpen, setIsRemarkPresetsModalOpen] = useState<boolean>(false);
+
+  const syncUnsavedCount = useCallback(() => {
+    const queuedCopy = failedSaveDeltasRef.current.slice();
+    setQueuedOfflineDeltas(queuedCopy);
+    setUnsavedChangesCount(queuedCopy.length + (hasFailedFullSaveRef.current ? 1 : 0));
+  }, []);
   const lastSyncedSnapshotRef = useRef<{
     selectedClass: string;
     selectedExam: string;
+    liveExamId: string;
+    liveCoScholasticExamIds?: string[];
     classes: ClassDefinition[];
     examConfigs: Record<string, ExamConfig>;
     students: StudentReportRow[];
     examMarksStore: ExamMarksStore;
     examBreakdownsStore: ExamBreakdownsStore;
+    examRemarksStore?: ExamRemarksStore;
+    reportCardTemplates?: ReportCardTemplateConfig[];
+    examTemplateAssignments?: ExamTemplateAssignmentMap;
   }>({
     selectedClass: initialPreparedState.selectedClass,
     selectedExam: initialPreparedState.selectedExam,
+    liveExamId: initialPreparedState.liveExamId || initialPreparedState.selectedExam,
+    liveCoScholasticExamIds: initialPreparedState.liveCoScholasticExamIds,
     classes: initialPreparedState.classes,
     examConfigs: initialPreparedState.examConfigs,
     students: initialPreparedState.students,
     examMarksStore: initialPreparedState.examMarksStore,
     examBreakdownsStore: initialPreparedState.examBreakdownsStore,
+    examRemarksStore: initialPreparedState.examRemarksStore,
+    reportCardTemplates: initialPreparedState.reportCardTemplates,
+    examTemplateAssignments: initialPreparedState.examTemplateAssignments,
   });
   const isStorageReadyRef = useRef<boolean>(Boolean(initialErpState?.initialized));
   const hasInitialServerStateRef = useRef<boolean>(Boolean(initialErpState?.initialized));
+  const skipInitialMountSyncRef = useRef<boolean>(Boolean(initialErpState?.initialized));
   const dirtyBeforeReadyRef = useRef<boolean>(false);
   const userPickedExamBeforeReadyRef = useRef<string | null>(null);
   const userPickedClassBeforeReadyRef = useRef<string | null>(null);
   const syncFromServerRef = useRef<(() => Promise<void>) | null>(null);
+  const handleSoftRefreshFromServerRef = useRef<(() => Promise<void>) | null>(null);
 
   // Persistent Classes Registry (supports adding, editing, deleting classes from Settings)
   const [classes, setClasses] = useState<ClassDefinition[]>(() => initialPreparedState.classes);
-  const [teacherMappingsVersion, setTeacherMappingsVersion] = useState<number>(0);
 
   const dynamicClassSections = useMemo(() => getSectionNames(classes), [classes]);
 
@@ -738,7 +766,8 @@ export default function SchoolErpPage({
       if (!rawCfg) return [];
       const eff = getEffectiveExamConfigForClass(rawCfg, section, classes);
       const subs =
-        isPtExam(rawCfg.code || examId) && !hasCsInPtExam(section)
+        isPtExam(rawCfg.code || examId) &&
+        !hasCsInPtExam(section, getGradeForSection(classes, section))
           ? eff.subjects.filter((s) => {
               const lower = s.name.trim().toLowerCase();
               return lower !== 'computer science' && lower !== 'cs';
@@ -757,13 +786,22 @@ export default function SchoolErpPage({
   const visibleExamConfigs = useMemo(() => {
     const allExams = Object.values(examConfigs);
     if (userRole === 'admin') return allExams;
+    if (isSpecialistTeacher) {
+      return allExams.filter((ex) => !isPtExam(ex.code || ex.id));
+    }
     const filtered = allExams.filter((ex) =>
       visibleClassSections.some(
         (sec) => getTeacherVisibleSubjectsForExamAndSection(ex.id, sec).length > 0
       )
     );
     return filtered.length > 0 ? filtered : allExams;
-  }, [examConfigs, userRole, visibleClassSections, getTeacherVisibleSubjectsForExamAndSection]);
+  }, [
+    examConfigs,
+    userRole,
+    isSpecialistTeacher,
+    visibleClassSections,
+    getTeacherVisibleSubjectsForExamAndSection,
+  ]);
 
   const getClassNumberForSection = useCallback(
     (sec: string): string => getGradeForSection(classes, sec),
@@ -793,18 +831,59 @@ export default function SchoolErpPage({
       classes.find((c) => sectionsMatch(c.section, teacherProfile.classTeacherOf!)) || null
     );
   }, [userRole, teacherProfile, classes]);
-  const canAccessClassTab = Boolean(classTeacherClassDef);
+  const canAccessClassTab = Boolean(classTeacherClassDef) && !isSpecialistTeacher;
 
-  const effectiveActiveTab: ActiveTab =
-    activeTab === 'class' && !canAccessClassTab
-      ? 'spreadsheet'
-      : activeTab === 'admin' && userRole !== 'admin'
-      ? 'spreadsheet'
-      : activeTab;
+  const effectiveActiveTab: ActiveTab = isSpecialistTeacher
+    ? 'remarks'
+    : activeTab === 'class' && !canAccessClassTab
+    ? 'spreadsheet'
+    : activeTab === 'admin' && userRole !== 'admin'
+    ? 'spreadsheet'
+    : activeTab;
 
   // Exam selection & Exam Configuration Store (persistent)
   const [selectedExam, setSelectedExam] = useState<string>(
     () => initialPreparedState.selectedExam
+  );
+  const [liveExamId, setLiveExamId] = useState<string>(
+    () =>
+      resolveLiveExamId({
+        liveExamId: initialPreparedState.liveExamId,
+        selectedExam: initialPreparedState.selectedExam,
+        examConfigs: initialPreparedState.examConfigs,
+      })
+  );
+  const [liveCoScholasticExamIds, setLiveCoScholasticExamIds] = useState<string[] | undefined>(
+    () =>
+      Array.isArray(initialPreparedState.liveCoScholasticExamIds)
+        ? initialPreparedState.liveCoScholasticExamIds
+        : undefined
+  );
+  const [academicSession, setAcademicSession] = useState<string>(
+    () => initialPreparedState.academicSession || SVA_EXAM_INFO.academicSession
+  );
+  const activeExamInfo = useMemo(
+    () => ({ ...SVA_EXAM_INFO, academicSession }),
+    [academicSession]
+  );
+
+  // Whether the currently viewed exam is editable by the signed-in user (Admin: always true; Teacher: only when selectedExam === liveExamId)
+  const isCurrentExamEditable = useMemo(
+    () => (isSpecialistTeacher ? false : canUserEditExam(selectedExam, liveExamId, userRole)),
+    [isSpecialistTeacher, selectedExam, liveExamId, userRole]
+  );
+
+  const isCurrentCoScholasticExamEditable = useMemo(
+    () =>
+      canUserEditCoScholasticExam({
+        examId: selectedExam,
+        liveExamId,
+        liveCoScholasticExamIds,
+        examConfigs,
+        role: userRole,
+        profile: teacherProfile,
+      }),
+    [selectedExam, liveExamId, liveCoScholasticExamIds, examConfigs, userRole, teacherProfile]
   );
 
   // Base exam config (global across classes, including classOverrides)
@@ -918,27 +997,7 @@ export default function SchoolErpPage({
     []
   );
 
-  const [isHorizontalScrollActive, setIsHorizontalScrollActive] = useState(false);
-  const horizontalScrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const scrollHorizontalBy = useCallback(
-    (container: HTMLDivElement | null, direction: 'left' | 'right') => {
-      if (!container) return;
-      setIsHorizontalScrollActive(true);
-      if (horizontalScrollTimeoutRef.current) {
-        clearTimeout(horizontalScrollTimeoutRef.current);
-      }
-      horizontalScrollTimeoutRef.current = setTimeout(() => {
-        setIsHorizontalScrollActive(false);
-      }, 450);
-      const step = 360;
-      const delta = direction === 'left' ? -step : step;
-      container.scrollBy({ left: delta, behavior: 'smooth' });
-    },
-    []
-  );
-
-  // Multi-exam marks & breakdowns stores so marks and internal components are preserved and isolated per exam
+  // Multi-exam marks, breakdowns & remarks stores so marks, internal components, and remarks are preserved and isolated per exam
   const [examMarksStore, setExamMarksStore] = useState<ExamMarksStore>(
     () => initialPreparedState.examMarksStore
   );
@@ -947,9 +1006,169 @@ export default function SchoolErpPage({
     () => initialPreparedState.examBreakdownsStore
   );
 
+  const [examRemarksStore, setExamRemarksStore] = useState<ExamRemarksStore>(
+    () => initialPreparedState.examRemarksStore || {}
+  );
+
+  const [reportCardTemplates, setReportCardTemplates] = useState<ReportCardTemplateConfig[]>(
+    () =>
+      initialPreparedState.reportCardTemplates &&
+      initialPreparedState.reportCardTemplates.length > 0
+        ? initialPreparedState.reportCardTemplates
+        : []
+  );
+  const templatesLoadedFromServerRef = useRef<boolean>(
+    Boolean(
+      initialPreparedState.reportCardTemplates &&
+        initialPreparedState.reportCardTemplates.length > 0
+    )
+  );
+  const [examTemplateAssignments, setExamTemplateAssignments] =
+    useState<ExamTemplateAssignmentMap>(
+      () => initialPreparedState.examTemplateAssignments || {}
+    );
+  const [isBatchPrintingMainView, setIsBatchPrintingMainView] = useState<boolean>(false);
+
+  // Load heavy report card templates on demand ONLY when entering /report-cards
+  useEffect(() => {
+    if (effectiveActiveTab !== 'reportcards') return;
+    if (templatesLoadedFromServerRef.current && reportCardTemplates.length > 0) return;
+    let cancelled = false;
+    void (async () => {
+      const res = await fetchReportCardTemplates();
+      if (cancelled) return;
+      if (res.ok && res.reportCardTemplates.length > 0) {
+        templatesLoadedFromServerRef.current = true;
+        reportCardTemplatesRef.current = res.reportCardTemplates;
+        const nextAssignments =
+          Object.keys(res.examTemplateAssignments || {}).length > 0
+            ? res.examTemplateAssignments
+            : undefined;
+        lastSyncedSnapshotRef.current = {
+          ...lastSyncedSnapshotRef.current,
+          reportCardTemplates: res.reportCardTemplates,
+          ...(nextAssignments ? { examTemplateAssignments: nextAssignments } : {}),
+        };
+        setReportCardTemplates(res.reportCardTemplates);
+        if (nextAssignments) {
+          examTemplateAssignmentsRef.current = nextAssignments;
+          setExamTemplateAssignments(nextAssignments);
+        }
+        return;
+      }
+      // Fall back to default built-in template definitions only when server has none
+      const mod = await import('@/lib/report-card-template').catch(() => null);
+      if (!cancelled && mod && reportCardTemplatesRef.current.length === 0) {
+        const defaults = mod.getDefaultReportCardTemplates(SCHOOL_LOGO_SRC);
+        reportCardTemplatesRef.current = defaults;
+        lastSyncedSnapshotRef.current = {
+          ...lastSyncedSnapshotRef.current,
+          reportCardTemplates: defaults,
+        };
+        setReportCardTemplates(defaults);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveActiveTab, reportCardTemplates.length]);
+
+  const activeCustomTemplateForSelectedExam = useMemo(
+    () =>
+      resolveActiveTemplateForExamLite({
+        examId: selectedExam,
+        templates: reportCardTemplates,
+        assignments: examTemplateAssignments,
+      }),
+    [selectedExam, reportCardTemplates, examTemplateAssignments]
+  );
+
+  const activeSubjectRemarksOn = activeCustomTemplateForSelectedExam
+    ? activeCustomTemplateForSelectedExam.subjectsTable.showRemarks
+    : !isPtExam(selectedExam);
+  const activeClassTeacherRemarksOn = activeCustomTemplateForSelectedExam
+    ? activeCustomTemplateForSelectedExam.summaryAndRemarks.showRemarksTable
+    : true;
+
+  const handleToggleReportCardRemarks = async (target: 'subject' | 'classTeacher') => {
+    const nextSubject = target === 'subject' ? !activeSubjectRemarksOn : activeSubjectRemarksOn;
+    const nextClassTeacher =
+      target === 'classTeacher' ? !activeClassTeacherRemarksOn : activeClassTeacherRemarksOn;
+    const nowTs = Date.now();
+
+    if (activeCustomTemplateForSelectedExam) {
+      templatesLoadedFromServerRef.current = true;
+      const targetId = activeCustomTemplateForSelectedExam.id;
+      setReportCardTemplates((prev) =>
+        prev.map((tpl) =>
+          tpl.id !== targetId
+            ? tpl
+            : {
+                ...tpl,
+                updatedAt: nowTs,
+                subjectsTable: {
+                  ...tpl.subjectsTable,
+                  showRemarks: nextSubject,
+                },
+                summaryAndRemarks: {
+                  ...tpl.summaryAndRemarks,
+                  showRemarksTable: nextClassTeacher,
+                },
+              }
+        )
+      );
+    } else {
+      const { createOfficialSvaReportCardTemplate } = await import('@/lib/report-card-template');
+      const materializedId = `tpl-sva-official-${selectedExam.toLowerCase()}-${Date.now().toString(36)}`;
+      const isPtSelected = isPtExam(selectedExam);
+      const base = createOfficialSvaReportCardTemplate({
+        id: materializedId,
+        name: `SVA Official (${selectedExam})`,
+        preset: isPtSelected ? 'official-pt' : 'official-sa',
+        officialExactLayout: isPtSelected ? 'sva-pt-card' : 'sva-sa-book',
+        logoUrl: SCHOOL_LOGO_SRC,
+      });
+      const configured: ReportCardTemplateConfig = {
+        ...base,
+        updatedAt: nowTs,
+        subjectsTable: {
+          ...base.subjectsTable,
+          showRemarks: nextSubject,
+        },
+        summaryAndRemarks: {
+          ...base.summaryAndRemarks,
+          showRemarksTable: nextClassTeacher,
+        },
+      };
+      templatesLoadedFromServerRef.current = true;
+      setReportCardTemplates((prev) => [...prev, configured]);
+      setExamTemplateAssignments((prev) => ({
+        ...prev,
+        [selectedExam]: configured.id,
+      }));
+    }
+
+    showToast(
+      target === 'subject'
+        ? nextSubject
+          ? 'Subject Remarks column enabled on report card.'
+          : 'Subject Remarks column hidden on report card.'
+        : nextClassTeacher
+        ? 'Class Teacher Remarks box enabled on report card.'
+        : 'Class Teacher Remarks box hidden on report card.'
+    );
+  };
+
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [filterStatus, setFilterStatus] = useState<FilterStatus>('all');
-  const [selectedStudentId, setSelectedStudentId] = useState<string>('STU-2026-0246');
+  const [selectedStudentId, setSelectedStudentId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const qStudent = new URLSearchParams(window.location.search).get('student');
+      if (qStudent && qStudent.trim()) return qStudent.trim();
+    }
+    return getLastSelectedStudentId() || 'STU-2026-0246';
+  });
   
   // Sorting state
   const [sortField, setSortField] = useState<SortField>('rollNo');
@@ -958,7 +1177,6 @@ export default function SchoolErpPage({
   // Modals & Panels
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [uploadTargetSubject, setUploadTargetSubject] = useState<string>('Science');
-  const [ledgerViewMode, setLedgerViewMode] = useState<'consolidated' | 'internal'>('internal');
   const [internalActiveSubject, setInternalActiveSubject] = useState<string>('English');
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<StudentReportRow | null>(null);
@@ -1039,6 +1257,15 @@ export default function SchoolErpPage({
   }, [isSubjectWiseTable, internalFieldKeys, displayedSubjects]);
 
   const consolidatedMarksStructure = useMemo(() => {
+    if (effectiveActiveTab !== 'spreadsheet' || selectedSubject !== 'consolidated') {
+      return {
+        totalCols: 0,
+        hasAnyMulti: false,
+        sections: [],
+        editableCols: [],
+        flatColIndexByKey: {} as Record<string, number>,
+      };
+    }
     const isPt = selectedExam.toUpperCase().startsWith('PT');
     const orderedSubs = orderSubjectsForConsolidated(activeSubjects);
     const flatColIndexByKey: Record<string, number> = {};
@@ -1079,7 +1306,7 @@ export default function SchoolErpPage({
       editableCols,
       flatColIndexByKey,
     };
-  }, [activeSubjects, selectedExam, students]);
+  }, [effectiveActiveTab, selectedSubject, activeSubjects, selectedExam, students]);
 
   // Excel & PDF Export Hub selection Matrix
   const [exportExam, setExportExam] = useState<string>(
@@ -1092,6 +1319,7 @@ export default function SchoolErpPage({
 
   // Resolved student list with target exam marks for export and preview (never leaks marks from other exams or unmapped subjects)
   const exportStudentsList = useMemo(() => {
+    if (effectiveActiveTab !== 'export') return [];
     const targetExam = exportExam || selectedExam;
     const baseList =
       targetExam === selectedExam
@@ -1115,9 +1343,11 @@ export default function SchoolErpPage({
         if (isClassTeacherForSection(s.section, 'teacher', teacherProfile)) {
           return s;
         }
-        const effSubjects = getEffectiveExamConfigForClass(targetExamCfg, s.section).subjects.map(
-          (sub) => sub.name
-        );
+        const effSubjects = getEffectiveExamConfigForClass(
+          targetExamCfg,
+          s.section,
+          classes
+        ).subjects.map((sub) => sub.name);
         const visibleSubs = getVisibleSubjectsForClass(
           effSubjects,
           s.section,
@@ -1141,6 +1371,7 @@ export default function SchoolErpPage({
         };
       });
   }, [
+    effectiveActiveTab,
     students,
     exportExam,
     selectedExam,
@@ -1150,12 +1381,13 @@ export default function SchoolErpPage({
     teacherProfile,
     examConfigs,
     baseExamConfig,
+    classes,
   ]);
 
 
 
-  // Table Pagination
-  const [pageSize, setPageSize] = useState<number | 'all'>('all');
+  // Table Pagination (default 50 shows every single class section on page 1 while capping All Classes DOM cost)
+  const [pageSize, setPageSize] = useState<number | 'all'>(50);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
   // Reset page when filters change (render-phase state adjustment)
@@ -1169,77 +1401,102 @@ export default function SchoolErpPage({
   // Enforce teacher class & subject scope (render-phase state adjustment)
   const [prevTeacherClassSync, setPrevTeacherClassSync] = useState<string>('');
   if (userRole === 'teacher') {
-    const fallbackClass = editableClassSections[0] || visibleClassSections[0] || '__NONE__';
-    if (
-      selectedClass === 'all' ||
-      !visibleClassSections.some((c) => sectionsMatch(c, selectedClass))
-    ) {
-      if (selectedClass !== fallbackClass) {
-        setSelectedClass(fallbackClass);
+    if (isSpecialistTeacher) {
+      if (
+        selectedClass !== 'all' &&
+        !visibleClassSections.some((c) => sectionsMatch(c, selectedClass))
+      ) {
+        setSelectedClass('all');
       }
-      if (exportClass !== fallbackClass) {
-        setExportClass(fallbackClass);
+      if (selectedRemarkScope !== 'co_scholastic_assigned') {
+        setSelectedRemarkScope('co_scholastic_assigned');
+      }
+      const saExamList = visibleExamConfigs.map((ex) => ex.id);
+      if (saExamList.length > 0 && !saExamList.includes(selectedExam)) {
+        const bestSa = resolveInitialSpecialistExam({
+          preferredExam: selectedExam,
+          liveExamId,
+          liveCoScholasticExamIds,
+          examConfigs,
+        });
+        if (bestSa && bestSa !== selectedExam) {
+          setSelectedExam(bestSa);
+        }
       }
     } else {
-      const teacherSyncKey = `${selectedClass}::${teacherProfile?.assignedSubject || ''}::${
-        teacherProfile?.classTeacherOf || ''
-      }::${(teacherProfile?.assignedClasses || []).join(',')}`;
-      const classChanged = prevTeacherClassSync !== teacherSyncKey;
-      if (classChanged) {
-        setPrevTeacherClassSync(teacherSyncKey);
-        const defaults = getDefaultTeacherScopesForSection({
-          section: selectedClass,
-          profile: teacherProfile,
-          visibleSubjectNames: activeSubjects.map((s) => s.name),
-        });
-        if (selectedSubject !== defaults.selectedSubject) {
-          setSelectedSubject(defaults.selectedSubject);
+      const fallbackClass = editableClassSections[0] || visibleClassSections[0] || '__NONE__';
+      if (
+        selectedClass === 'all' ||
+        !visibleClassSections.some((c) => sectionsMatch(c, selectedClass))
+      ) {
+        if (selectedClass !== fallbackClass) {
+          setSelectedClass(fallbackClass);
         }
-        if (
-          defaults.internalActiveSubject &&
-          internalActiveSubject !== defaults.internalActiveSubject
-        ) {
-          setInternalActiveSubject(defaults.internalActiveSubject);
+        if (exportClass !== fallbackClass) {
+          setExportClass(fallbackClass);
         }
-        if (selectedRemarkScope !== defaults.selectedRemarkScope) {
-          setSelectedRemarkScope(defaults.selectedRemarkScope);
-        }
-        if (exportSubjectScope !== defaults.exportSubjectScope) {
-          setExportSubjectScope(defaults.exportSubjectScope);
-        }
-      } else if (!isClassTeacherOfSelectedClass && activeSubjects.length > 0) {
-        const firstSubName = activeSubjects[0].name;
-        if (!activeSubjects.some((s) => subjectsMatch(s.name, selectedSubject))) {
-          setSelectedSubject(firstSubName);
-          setInternalActiveSubject(firstSubName);
-        }
-        if (!activeSubjects.some((s) => subjectsMatch(s.name, selectedRemarkScope))) {
-          setSelectedRemarkScope(firstSubName);
-        }
-        if (!activeSubjects.some((s) => subjectsMatch(s.name, exportSubjectScope))) {
-          setExportSubjectScope(firstSubName);
-        }
-      } else if (isClassTeacherOfSelectedClass) {
-        if (
-          selectedSubject !== 'all' &&
-          selectedSubject !== 'consolidated' &&
-          !activeSubjects.some((s) => subjectsMatch(s.name, selectedSubject))
-        ) {
-          setSelectedSubject('all');
-        }
-        if (
-          selectedRemarkScope !== 'all' &&
-          selectedRemarkScope !== 'class_teacher' &&
-          !activeSubjects.some((s) => subjectsMatch(s.name, selectedRemarkScope))
-        ) {
-          setSelectedRemarkScope('all');
-        }
-        if (
-          exportSubjectScope !== 'all_consolidated' &&
-          exportSubjectScope !== 'consolidated' &&
-          !activeSubjects.some((s) => subjectsMatch(s.name, exportSubjectScope))
-        ) {
-          setExportSubjectScope('all_consolidated');
+      } else {
+        const teacherSyncKey = `${selectedClass}::${teacherProfile?.assignedSubject || ''}::${
+          teacherProfile?.classTeacherOf || ''
+        }::${(teacherProfile?.assignedClasses || []).join(',')}`;
+        const classChanged = prevTeacherClassSync !== teacherSyncKey;
+        if (classChanged) {
+          setPrevTeacherClassSync(teacherSyncKey);
+          const defaults = getDefaultTeacherScopesForSection({
+            section: selectedClass,
+            profile: teacherProfile,
+            visibleSubjectNames: activeSubjects.map((s) => s.name),
+          });
+          if (selectedSubject !== defaults.selectedSubject) {
+            setSelectedSubject(defaults.selectedSubject);
+          }
+          if (
+            defaults.internalActiveSubject &&
+            internalActiveSubject !== defaults.internalActiveSubject
+          ) {
+            setInternalActiveSubject(defaults.internalActiveSubject);
+          }
+          if (selectedRemarkScope !== defaults.selectedRemarkScope) {
+            setSelectedRemarkScope(defaults.selectedRemarkScope);
+          }
+          if (exportSubjectScope !== defaults.exportSubjectScope) {
+            setExportSubjectScope(defaults.exportSubjectScope);
+          }
+        } else if (!isClassTeacherOfSelectedClass && activeSubjects.length > 0) {
+          const firstSubName = activeSubjects[0].name;
+          if (!activeSubjects.some((s) => subjectsMatch(s.name, selectedSubject))) {
+            setSelectedSubject(firstSubName);
+            setInternalActiveSubject(firstSubName);
+          }
+          if (!activeSubjects.some((s) => subjectsMatch(s.name, selectedRemarkScope))) {
+            setSelectedRemarkScope(firstSubName);
+          }
+          if (!activeSubjects.some((s) => subjectsMatch(s.name, exportSubjectScope))) {
+            setExportSubjectScope(firstSubName);
+          }
+        } else if (isClassTeacherOfSelectedClass) {
+          if (
+            selectedSubject !== 'all' &&
+            selectedSubject !== 'consolidated' &&
+            !activeSubjects.some((s) => subjectsMatch(s.name, selectedSubject))
+          ) {
+            setSelectedSubject('all');
+          }
+          if (
+            selectedRemarkScope !== 'all' &&
+            selectedRemarkScope !== 'class_teacher' &&
+            !selectedRemarkScope.startsWith('co_scholastic_') &&
+            !activeSubjects.some((s) => subjectsMatch(s.name, selectedRemarkScope))
+          ) {
+            setSelectedRemarkScope('all');
+          }
+          if (
+            exportSubjectScope !== 'all_consolidated' &&
+            exportSubjectScope !== 'consolidated' &&
+            !activeSubjects.some((s) => subjectsMatch(s.name, exportSubjectScope))
+          ) {
+            setExportSubjectScope('all_consolidated');
+          }
         }
       }
     }
@@ -1306,6 +1563,18 @@ export default function SchoolErpPage({
   const [quickToast, setQuickToast] = useState<string | null>(null);
   const [reportZoom, setReportZoom] = useState<'100%' | '90%' | '80%'>('100%');
 
+  // Close inline modals cleanly on Escape
+  useEffect(() => {
+    if (!editingStudent && !isShortcutsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isShortcutsModalOpen) setIsShortcutsModalOpen(false);
+      else if (editingStudent) setEditingStudent(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingStudent, isShortcutsModalOpen]);
+
   // Close context menu on outside mousedown/click/focus, scroll, resize, or keydown
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const isContextMenuOpen = Boolean(contextMenu);
@@ -1369,6 +1638,7 @@ export default function SchoolErpPage({
     students: StudentReportRow[];
     examMarksStore: ExamMarksStore;
     examBreakdownsStore: ExamBreakdownsStore;
+    examRemarksStore: ExamRemarksStore;
   };
   const [undoStack, setUndoStack] = useState<UndoSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<UndoSnapshot[]>([]);
@@ -1382,31 +1652,53 @@ export default function SchoolErpPage({
       subjectRemarks: s.subjectRemarks ? { ...s.subjectRemarks } : undefined,
     }));
 
-  const cloneMarksStoreSnapshot = (store: ExamMarksStore): ExamMarksStore => {
-    const out: ExamMarksStore = {};
-    Object.entries(store).forEach(([exId, byStu]) => {
+  // Shallow-preserve inactive exam buckets since store updates replace per-exam maps immutably
+  const cloneMarksStoreSnapshot = (store: ExamMarksStore, activeExamId?: string): ExamMarksStore => {
+    const out: ExamMarksStore = { ...store };
+    if (activeExamId && store[activeExamId]) {
       const m: Record<string, Record<string, number | 'AB' | null>> = {};
-      Object.entries(byStu || {}).forEach(([sId, marks]) => {
+      Object.entries(store[activeExamId] || {}).forEach(([sId, marks]) => {
         m[sId] = { ...marks };
       });
-      out[exId] = m;
-    });
+      out[activeExamId] = m;
+    }
     return out;
   };
 
-  const cloneBreakdownsStoreSnapshot = (store: ExamBreakdownsStore): ExamBreakdownsStore => {
-    const out: ExamBreakdownsStore = {};
-    Object.entries(store).forEach(([exId, byStu]) => {
+  const cloneBreakdownsStoreSnapshot = (
+    store: ExamBreakdownsStore,
+    activeExamId?: string
+  ): ExamBreakdownsStore => {
+    const out: ExamBreakdownsStore = { ...store };
+    if (activeExamId && store[activeExamId]) {
       const m: Record<string, Record<string, SubjectBreakdown>> = {};
-      Object.entries(byStu || {}).forEach(([sId, bds]) => {
+      Object.entries(store[activeExamId] || {}).forEach(([sId, bds]) => {
         const subMap: Record<string, SubjectBreakdown> = {};
         Object.entries(bds || {}).forEach(([subName, bd]) => {
           subMap[subName] = { ...bd };
         });
         m[sId] = subMap;
       });
-      out[exId] = m;
-    });
+      out[activeExamId] = m;
+    }
+    return out;
+  };
+
+  const cloneRemarksStoreSnapshot = (
+    store: ExamRemarksStore,
+    activeExamId?: string
+  ): ExamRemarksStore => {
+    const out: ExamRemarksStore = { ...(store || {}) };
+    if (activeExamId && store?.[activeExamId]) {
+      const m: Record<string, { customRemarks?: string; subjectRemarks?: Record<string, string> }> = {};
+      Object.entries(store[activeExamId] || {}).forEach(([sId, remObj]) => {
+        m[sId] = {
+          customRemarks: remObj?.customRemarks,
+          subjectRemarks: remObj?.subjectRemarks ? { ...remObj.subjectRemarks } : {},
+        };
+      });
+      out[activeExamId] = m;
+    }
     return out;
   };
 
@@ -1420,12 +1712,19 @@ export default function SchoolErpPage({
     lastUndoTimeRef.current = now;
     const snap: UndoSnapshot = {
       students: cloneRosterSnapshot(currentStudents),
-      examMarksStore: cloneMarksStoreSnapshot(examMarksStore),
-      examBreakdownsStore: cloneBreakdownsStoreSnapshot(examBreakdownsStore),
+      examMarksStore: cloneMarksStoreSnapshot(examMarksStoreRef.current, selectedExamRef.current),
+      examBreakdownsStore: cloneBreakdownsStoreSnapshot(
+        examBreakdownsStoreRef.current,
+        selectedExamRef.current
+      ),
+      examRemarksStore: cloneRemarksStoreSnapshot(
+        examRemarksStoreRef.current,
+        selectedExamRef.current
+      ),
     };
     setUndoStack((prev) => [...prev.slice(-25), snap]);
     setRedoStack([]);
-  }, [examMarksStore, examBreakdownsStore, setUndoStack, setRedoStack]);
+  }, [setUndoStack, setRedoStack]);
 
   const showToast = useCallback((message: string) => {
     if (toastTimerRef.current) {
@@ -1438,144 +1737,185 @@ export default function SchoolErpPage({
     }, 3000);
   }, []);
 
+  const handleOpenRemarksTab = useCallback(() => {
+    setActiveTab('remarks');
+  }, [setActiveTab]);
+
+  const handleOpenPage3InRemarks = useCallback(() => {
+    setSelectedRemarkScope('co_scholastic_all');
+    setActiveTab('remarks');
+  }, [setActiveTab]);
+
   // Google Apps Script Auto-Sync state (SSR-safe initialization)
   const [sheetsSyncStatus, setSheetsSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
-  const autoSyncTimerRef = useRef<NodeJS.Timeout | null>(null);
   const pendingSheetExamsRef = useRef<Set<string>>(new Set());
   const needsFullSheetSyncRef = useRef<boolean>(false);
-  const isSheetSyncRunningRef = useRef<boolean>(false);
   const studentsRef = useRef<StudentReportRow[]>(students);
   const selectedExamRef = useRef<string>(selectedExam);
+  const liveExamIdRef = useRef<string>(liveExamId);
+  const liveCoScholasticExamIdsRef = useRef<string[] | undefined>(liveCoScholasticExamIds);
+  const academicSessionRef = useRef<string>(academicSession);
   const selectedClassRef = useRef<string>(selectedClass);
   const classesRef = useRef<ClassDefinition[]>(classes);
   const examConfigsRef = useRef<Record<string, ExamConfig>>(examConfigs);
   const examMarksStoreRef = useRef<ExamMarksStore>(examMarksStore);
   const examBreakdownsStoreRef = useRef<ExamBreakdownsStore>(examBreakdownsStore);
+  const examRemarksStoreRef = useRef<ExamRemarksStore>(examRemarksStore);
+  const reportCardTemplatesRef = useRef<ReportCardTemplateConfig[]>(reportCardTemplates);
+  const examTemplateAssignmentsRef = useRef<ExamTemplateAssignmentMap>(examTemplateAssignments);
 
   useEffect(() => {
     isStorageReadyRef.current = isStorageReady;
     studentsRef.current = students;
     selectedExamRef.current = selectedExam;
+    liveExamIdRef.current = liveExamId;
+    liveCoScholasticExamIdsRef.current = liveCoScholasticExamIds;
+    academicSessionRef.current = academicSession;
     selectedClassRef.current = selectedClass;
     classesRef.current = classes;
     examConfigsRef.current = examConfigs;
     examMarksStoreRef.current = examMarksStore;
     examBreakdownsStoreRef.current = examBreakdownsStore;
-  }, [isStorageReady, students, selectedExam, selectedClass, classes, examConfigs, examMarksStore, examBreakdownsStore]);
+    examRemarksStoreRef.current = examRemarksStore;
+    reportCardTemplatesRef.current = reportCardTemplates;
+    examTemplateAssignmentsRef.current = examTemplateAssignments;
+  }, [
+    isStorageReady,
+    students,
+    selectedExam,
+    liveExamId,
+    liveCoScholasticExamIds,
+    academicSession,
+    selectedClass,
+    classes,
+    examConfigs,
+    examMarksStore,
+    examBreakdownsStore,
+    examRemarksStore,
+    reportCardTemplates,
+    examTemplateAssignments,
+  ]);
 
+  // On route navigation away from '/', hand off the live in-memory ERP state to the shared
+  // client cache so /settings and /designer hydrate in 0ms without a blank spinner.
+  useEffect(() => {
+    return () => {
+      if (!isStorageReadyRef.current) return;
+      setCachedErpSnapshot({
+        state: {
+          version: 1,
+          initialized: true,
+          updatedAt: stateUpdatedAtRef.current || Date.now(),
+          academicSession: academicSessionRef.current,
+          selectedClass: selectedClassRef.current,
+          selectedExam: selectedExamRef.current,
+          liveExamId: liveExamIdRef.current,
+          ...(liveCoScholasticExamIdsRef.current !== undefined
+            ? { liveCoScholasticExamIds: liveCoScholasticExamIdsRef.current }
+            : {}),
+          classes: classesRef.current,
+          examConfigs: examConfigsRef.current,
+          students: studentsRef.current,
+          examMarksStore: examMarksStoreRef.current,
+          examBreakdownsStore: examBreakdownsStoreRef.current,
+          examRemarksStore: examRemarksStoreRef.current,
+          reportCardTemplates: reportCardTemplatesRef.current,
+          examTemplateAssignments: examTemplateAssignmentsRef.current,
+        },
+        etag: lastErpStateEtagRef.current,
+        teacherProfile: teacherProfileRef.current,
+        role: userRole,
+        username: username || userRole,
+      });
+    };
+  }, [userRole, username]);
+
+  const cleanedLegacyBrowserDataRef = useRef(false);
+  const deltaQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastErpStateEtagRef = useRef<string | null>(null);
+  const pendingMicroDeltasRef = useRef<MarkDeltaItem[]>([]);
+  const pendingMicroSnapshotRef = useRef<StudentReportRow[] | undefined>(undefined);
+  const microDeltaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // School Server SQLite WAL is the sole primary database.
+  // Keep only lightweight UI view preferences in localStorage and purge any legacy bulky ERP keys
+  // so browser storage can never bloat, lag typing, or conflict with the server database.
   const writeStateToLocalStorage = useCallback((state: PersistedErpState) => {
     if (typeof window === 'undefined') return;
     try {
       localStorage.setItem(SVA_STORAGE_KEYS.SELECTED_CLASS, state.selectedClass);
       localStorage.setItem(SVA_STORAGE_KEYS.SELECTED_EXAM, state.selectedExam);
-      localStorage.setItem(SVA_STORAGE_KEYS.CLASSES, JSON.stringify(state.classes));
-      localStorage.setItem(SVA_STORAGE_KEYS.EXAM_CONFIGS, JSON.stringify(state.examConfigs));
-      localStorage.setItem(SVA_STORAGE_KEYS.STUDENTS, JSON.stringify(state.students));
-      localStorage.setItem(SVA_STORAGE_KEYS.EXAM_MARKS_STORE, JSON.stringify(state.examMarksStore));
-      localStorage.setItem(
-        SVA_STORAGE_KEYS.EXAM_BREAKDOWNS_STORE,
-        JSON.stringify(state.examBreakdownsStore)
-      );
-      localStorage.setItem(SVA_STORAGE_KEYS.UPDATED_AT, String(state.updatedAt));
-      localStorage.setItem(SVA_STORAGE_KEYS.INIT_FLAG, '1');
-    } catch (e) {
-      console.warn('Failed to save ERP state to localStorage (backend backup remains active):', e);
-    }
-  }, []);
-
-  useEffect(() => {
-    void testFirestoreConnection();
-  }, []);
-
-  const persistToBackend = useCallback((state: PersistedErpState, immediate = true) => {
-    if (serverSaveTimerRef.current) {
-      clearTimeout(serverSaveTimerRef.current);
-      serverSaveTimerRef.current = null;
-    }
-    const send = (): Promise<void> => {
-      const fullSheetSync = needsFullSheetSyncRef.current;
-      const queuedExams = Array.from(pendingSheetExamsRef.current);
-      const dirtyExams = Array.from(
-        new Set([...queuedExams, ...(state.selectedExam ? [state.selectedExam] : [])])
-      );
-      const payload = JSON.stringify({
-        state,
-        gasUrl: getStoredGasUrl(),
-        dirtyExams,
-        fullSheetSync,
-      });
-      const reqPromise = fetch('/api/erp-state', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAdminAuthHeaders(),
-        },
-        body: payload,
-        keepalive: payload.length < 60000,
-      })
-        .then(async (res) => {
-          if (res.ok) {
-            const data = await res.json().catch(() => null);
-            if (typeof data?.updatedAt === 'number' && data.updatedAt > stateUpdatedAtRef.current) {
-              stateUpdatedAtRef.current = data.updatedAt;
-              if (typeof window !== 'undefined') {
-                try {
-                  localStorage.setItem(SVA_STORAGE_KEYS.UPDATED_AT, String(data.updatedAt));
-                } catch {}
-              }
-            }
-            if (data?.syncStatus?.status === 'synced') {
-              setSheetsSyncStatus('synced');
-              if (data.syncStatus.lastSyncedAt) {
-                setLastSyncTime(data.syncStatus.lastSyncedAt);
-              }
-            } else if (data?.syncStatus?.status === 'syncing') {
-              setSheetsSyncStatus('syncing');
-            }
-            if (fullSheetSync) {
-              needsFullSheetSyncRef.current = false;
-            }
-          }
-          return undefined;
-        })
-        .catch((err) => {
-          console.warn('Backend ERP state sync warning:', err);
-        })
-        .finally(() => {
-          pendingBackendSavesRef.current.delete(reqPromise);
-        });
-      pendingBackendSavesRef.current.add(reqPromise);
-      return reqPromise;
-    };
-    if (immediate) {
-      return send();
-    } else {
-      serverSaveTimerRef.current = setTimeout(() => {
-        serverSaveTimerRef.current = null;
-        void send();
-      }, 40);
-      return Promise.resolve();
-    }
-  }, []);
-
-  const sendInstantMarkDeltas = useCallback(
-    (deltas: MarkDeltaItem[], nextStudentsSnapshot?: StudentReportRow[]) => {
-      if (!deltas || deltas.length === 0) return;
-      skipNextFullBackendPostRef.current = true;
-      setSheetsSyncStatus('syncing');
-
-      const CHUNK_SIZE = 40;
-      const chunks: MarkDeltaItem[][] = [];
-      for (let i = 0; i < deltas.length; i += CHUNK_SIZE) {
-        chunks.push(deltas.slice(i, i + CHUNK_SIZE));
+      if (!cleanedLegacyBrowserDataRef.current) {
+        cleanedLegacyBrowserDataRef.current = true;
+        const legacyDataKeys = [
+          SVA_STORAGE_KEYS.CLASSES,
+          SVA_STORAGE_KEYS.EXAM_CONFIGS,
+          SVA_STORAGE_KEYS.STUDENTS,
+          SVA_STORAGE_KEYS.EXAM_MARKS_STORE,
+          SVA_STORAGE_KEYS.EXAM_BREAKDOWNS_STORE,
+          SVA_STORAGE_KEYS.EXAM_REMARKS_STORE,
+          SVA_STORAGE_KEYS.REPORT_CARD_TEMPLATES,
+          SVA_STORAGE_KEYS.EXAM_TEMPLATE_ASSIGNMENTS,
+          SVA_STORAGE_KEYS.LIVE_EXAM,
+          SVA_STORAGE_KEYS.UPDATED_AT,
+          SVA_STORAGE_KEYS.INIT_FLAG,
+        ];
+        legacyDataKeys.forEach((key) => localStorage.removeItem(key));
       }
+    } catch {
+      // Ignore browser storage quota/privacy mode errors; server DB is primary
+    }
+  }, []);
 
-      const gasUrl = getStoredGasUrl();
-      for (const chunk of chunks) {
-        const payload = JSON.stringify({ deltas: chunk, gasUrl });
-        pendingDeltasCountRef.current += 1;
-        const reqPromise = fetch('/api/marks', {
+  const persistToBackend = useCallback(
+    (
+      state: PersistedErpState,
+      immediate = true,
+      options?: { dirtyExams?: string[]; forceOverwrite?: boolean }
+    ) => {
+      if (userRole === 'teacher' && isCoScholasticSpecialist(teacherProfileRef.current)) {
+        return Promise.resolve();
+      }
+      if (serverSaveTimerRef.current) {
+        clearTimeout(serverSaveTimerRef.current);
+        serverSaveTimerRef.current = null;
+      }
+      if (Array.isArray(options?.dirtyExams)) {
+        for (const ex of options.dirtyExams) {
+          if (typeof ex === 'string' && ex.trim()) {
+            pendingDirtyExamsRef.current.add(ex.trim());
+          }
+        }
+      }
+      if (options?.forceOverwrite) {
+        pendingForceOverwriteRef.current = true;
+      }
+      const send = (): Promise<void> => {
+        const fullSheetSync = needsFullSheetSyncRef.current;
+        const queuedExams = Array.from(pendingSheetExamsRef.current);
+        const scopedDirty = Array.from(pendingDirtyExamsRef.current);
+        const forceOverwrite = pendingForceOverwriteRef.current;
+        pendingDirtyExamsRef.current = new Set();
+        pendingForceOverwriteRef.current = false;
+        const dirtyExams = Array.from(
+          new Set([...queuedExams, ...scopedDirty])
+        );
+        const stateForServer: PersistedErpState = templatesLoadedFromServerRef.current
+          ? state
+          : (() => {
+              const { reportCardTemplates: _omitTemplates, ...rest } = state;
+              void _omitTemplates;
+              return rest as PersistedErpState;
+            })();
+        const baseUpdatedAt = serverBaseUpdatedAtRef.current;
+        const payload = JSON.stringify({
+          state: stateForServer,
+          dirtyExams,
+          ...(baseUpdatedAt > 0 ? { baseUpdatedAt } : {}),
+          ...(forceOverwrite ? { forceOverwrite: true } : {}),
+        });
+        const reqPromise = fetch('/api/erp-state', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1585,33 +1925,23 @@ export default function SchoolErpPage({
           keepalive: payload.length < 60000,
         })
           .then(async (res) => {
-            if (res.status === 409) {
-              const snapshot: PersistedErpState = {
-                version: 1,
-                initialized: true,
-                updatedAt: stateUpdatedAtRef.current || Date.now(),
-                selectedClass: selectedClassRef.current,
-                selectedExam: selectedExamRef.current,
-                classes: classesRef.current,
-                examConfigs: examConfigsRef.current,
-                students: nextStudentsSnapshot || studentsRef.current,
-                examMarksStore: examMarksStoreRef.current,
-                examBreakdownsStore: examBreakdownsStoreRef.current,
-              };
-              await persistToBackend(snapshot, true);
-              return;
-            }
             if (res.ok) {
+              setIsOffline(false);
+              if (hasFailedFullSaveRef.current) {
+                hasFailedFullSaveRef.current = false;
+                syncUnsavedCount();
+              }
               const data = await res.json().catch(() => null);
-              if (
-                typeof data?.updatedAt === 'number' &&
-                data.updatedAt > stateUpdatedAtRef.current
-              ) {
-                stateUpdatedAtRef.current = data.updatedAt;
-                if (typeof window !== 'undefined') {
-                  try {
-                    localStorage.setItem(SVA_STORAGE_KEYS.UPDATED_AT, String(data.updatedAt));
-                  } catch {}
+              if (typeof data?.updatedAt === 'number') {
+                if (data.updatedAt > serverBaseUpdatedAtRef.current) {
+                  serverBaseUpdatedAtRef.current = data.updatedAt;
+                }
+                if (data.updatedAt > stateUpdatedAtRef.current) {
+                  stateUpdatedAtRef.current = data.updatedAt;
+                  lastErpStateEtagRef.current =
+                    userRole === 'admin'
+                      ? `W/"erp-${data.updatedAt}-${activeTabRef.current === 'reportcards' ? 'f' : 's'}-a"`
+                      : null;
                 }
               }
               if (data?.syncStatus?.status === 'synced') {
@@ -1619,23 +1949,291 @@ export default function SchoolErpPage({
                 if (data.syncStatus.lastSyncedAt) {
                   setLastSyncTime(data.syncStatus.lastSyncedAt);
                 }
+              } else if (data?.syncStatus?.status === 'syncing') {
+                setSheetsSyncStatus('syncing');
               }
+              if (fullSheetSync) {
+                needsFullSheetSyncRef.current = false;
+              }
+              void loadEditedMarkCellsRef.current?.();
+            } else if (res.status === 409) {
+              hasFailedFullSaveRef.current = false;
+              syncUnsavedCount();
+              setSheetsSyncStatus('synced');
+              const conflictData = await res.json().catch(() => null);
+              console.warn('Backend ERP state write skipped (newer server state):', conflictData);
+              showToast('Newer school records found on server — refreshing latest data.');
+              void handleSoftRefreshFromServerRef.current?.();
+            } else {
+              for (const ex of scopedDirty) pendingDirtyExamsRef.current.add(ex);
+              if (forceOverwrite) pendingForceOverwriteRef.current = true;
+              setSheetsSyncStatus('error');
+              if (res.status >= 500 || res.status === 408 || res.status === 429) {
+                hasFailedFullSaveRef.current = true;
+                syncUnsavedCount();
+              }
+              console.warn('Backend ERP state save rejected:', res.status);
             }
+            return undefined;
           })
           .catch((err) => {
-            console.warn('Instant mark delta save warning:', err);
+            for (const ex of scopedDirty) pendingDirtyExamsRef.current.add(ex);
+            if (forceOverwrite) pendingForceOverwriteRef.current = true;
+            setSheetsSyncStatus('error');
+            hasFailedFullSaveRef.current = true;
+            syncUnsavedCount();
+            if (typeof navigator !== 'undefined' && !navigator.onLine) {
+              setIsOffline(true);
+            }
+            console.warn('Backend ERP state sync warning:', err);
           })
           .finally(() => {
-            pendingDeltasCountRef.current = Math.max(0, pendingDeltasCountRef.current - 1);
             pendingBackendSavesRef.current.delete(reqPromise);
           });
         pendingBackendSavesRef.current.add(reqPromise);
+        return reqPromise;
+      };
+      if (immediate) {
+        return send();
+      } else {
+        serverSaveTimerRef.current = setTimeout(() => {
+          serverSaveTimerRef.current = null;
+          void send();
+        }, 40);
+        return Promise.resolve();
       }
     },
-    [persistToBackend]
+    [userRole, syncUnsavedCount, showToast]
+  );
+
+  const dispatchMarkDeltasNow = useCallback(
+    (deltas: MarkDeltaItem[], nextStudentsSnapshot?: StudentReportRow[]) => {
+      if (!deltas || deltas.length === 0) return;
+      skipNextFullBackendPostRef.current = true;
+      setSheetsSyncStatus('syncing');
+
+      // If browser is offline right now, immediately store deltas in IndexedDB + register Background Sync
+      // so edits survive closing the tab and auto-sync when connectivity returns.
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOffline(true);
+        setSheetsSyncStatus('error');
+        failedSaveDeltasRef.current = mergePendingMarkDeltas(failedSaveDeltasRef.current, deltas);
+        syncUnsavedCount();
+        void enqueueOfflineDeltas(offlineAccountKey, deltas);
+        return;
+      }
+
+      const CHUNK_SIZE = 40;
+      const chunks: MarkDeltaItem[][] = [];
+      for (let i = 0; i < deltas.length; i += CHUNK_SIZE) {
+        chunks.push(deltas.slice(i, i + CHUNK_SIZE));
+      }
+
+      // Queue chunks strictly in FIFO order so rapid typing (e.g., "1" then "18")
+      // can never arrive out-of-order and overwrite newer marks in SQLite.
+      for (const chunk of chunks) {
+        const payload = JSON.stringify({ deltas: chunk });
+        pendingDeltasCountRef.current += 1;
+
+        const runChunk = async (): Promise<void> => {
+          try {
+            const res = await fetch('/api/marks', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...getAdminAuthHeaders(),
+              },
+              body: payload,
+              keepalive: payload.length < 60000,
+            });
+            if (res.status === 409) {
+              const conflictBody = await res.json().catch(() => null);
+              if (conflictBody?.needsFullSync) {
+                const snapshot: PersistedErpState = {
+                  version: 1,
+                  initialized: true,
+                  updatedAt: stateUpdatedAtRef.current || Date.now(),
+                  academicSession: academicSessionRef.current,
+                  selectedClass: selectedClassRef.current,
+                  selectedExam: selectedExamRef.current,
+                  liveExamId: liveExamIdRef.current,
+                  classes: classesRef.current,
+                  examConfigs: examConfigsRef.current,
+                  students: nextStudentsSnapshot || studentsRef.current,
+                  examMarksStore: examMarksStoreRef.current,
+                  examBreakdownsStore: examBreakdownsStoreRef.current,
+                  examRemarksStore: examRemarksStoreRef.current,
+                  reportCardTemplates: reportCardTemplatesRef.current,
+                  examTemplateAssignments: examTemplateAssignmentsRef.current,
+                };
+                await persistToBackend(snapshot, true, { dirtyExams: ['*'] });
+              } else {
+                void handleSoftRefreshFromServerRef.current?.();
+              }
+              return;
+            }
+            if (res.ok) {
+              setIsOffline(false);
+              const data = await res.json().catch(() => null);
+              if (typeof data?.updatedAt === 'number') {
+                if (data.updatedAt > serverBaseUpdatedAtRef.current) {
+                  serverBaseUpdatedAtRef.current = data.updatedAt;
+                }
+                if (data.updatedAt > stateUpdatedAtRef.current) {
+                  stateUpdatedAtRef.current = data.updatedAt;
+                  lastErpStateEtagRef.current =
+                    userRole === 'admin'
+                      ? `W/"erp-${data.updatedAt}-${activeTabRef.current === 'reportcards' ? 'f' : 's'}-a"`
+                      : null;
+                }
+              }
+              if (Array.isArray(data?.editedCells) && data.editedCells.length > 0) {
+                const incomingEdited = data.editedCells as EditedMarkCellRecord[];
+                setEditedMarkCells((prev) => {
+                  const byKey = new Map<string, EditedMarkCellRecord>();
+                  for (const item of prev) {
+                    byKey.set(
+                      `${item.examId}::${item.studentId}::${item.subjectName}::${item.componentKey}`,
+                      item
+                    );
+                  }
+                  for (const item of incomingEdited) {
+                    if (item && item.editedAfter1h) {
+                      byKey.set(
+                        `${item.examId}::${item.studentId}::${item.subjectName}::${item.componentKey}`,
+                        item
+                      );
+                    }
+                  }
+                  return Array.from(byKey.values());
+                });
+              }
+              if (data?.syncStatus?.status === 'synced') {
+                setSheetsSyncStatus('synced');
+                if (data.syncStatus.lastSyncedAt) {
+                  setLastSyncTime(data.syncStatus.lastSyncedAt);
+                }
+              }
+            } else {
+              setSheetsSyncStatus('error');
+              if (res.status >= 500 || res.status === 408 || res.status === 429) {
+                failedSaveDeltasRef.current = mergePendingMarkDeltas(
+                  failedSaveDeltasRef.current,
+                  chunk
+                );
+                syncUnsavedCount();
+                void saveOfflineQueuedDeltas(offlineAccountKey, failedSaveDeltasRef.current);
+                void registerOfflineBackgroundSync();
+              }
+              console.warn('Instant mark delta save rejected:', res.status);
+            }
+          } catch (err) {
+            setSheetsSyncStatus('error');
+            failedSaveDeltasRef.current = mergePendingMarkDeltas(
+              failedSaveDeltasRef.current,
+              chunk
+            );
+            syncUnsavedCount();
+            void saveOfflineQueuedDeltas(offlineAccountKey, failedSaveDeltasRef.current);
+            void registerOfflineBackgroundSync();
+            if (typeof navigator !== 'undefined' && !navigator.onLine) {
+              setIsOffline(true);
+            }
+            console.warn('Instant mark delta save warning:', err);
+          }
+        };
+
+        const queuedPromise: Promise<void> = deltaQueueRef.current
+          .then(runChunk, runChunk)
+          .finally(() => {
+            pendingDeltasCountRef.current = Math.max(0, pendingDeltasCountRef.current - 1);
+            pendingBackendSavesRef.current.delete(queuedPromise);
+          });
+        deltaQueueRef.current = queuedPromise;
+        pendingBackendSavesRef.current.add(queuedPromise);
+      }
+    },
+    [persistToBackend, userRole, syncUnsavedCount, offlineAccountKey]
+  );
+
+  const flushBufferedMarkDeltas = useCallback(() => {
+    if (microDeltaTimerRef.current) {
+      clearTimeout(microDeltaTimerRef.current);
+      microDeltaTimerRef.current = null;
+    }
+    if (pendingMicroDeltasRef.current.length === 0) return;
+
+    const queued = pendingMicroDeltasRef.current;
+    const snap = pendingMicroSnapshotRef.current;
+    pendingMicroDeltasRef.current = [];
+    pendingMicroSnapshotRef.current = undefined;
+
+    // Coalesce duplicate rapid edits to the exact same cell (e.g. "8" then "85", or Backspace -> "1" -> "15")
+    const deduped: MarkDeltaItem[] = [];
+    const keyToIdx = new Map<string, number>();
+    for (const item of queued) {
+      let key: string | null = null;
+      if (item.kind === 'subject_mark') {
+        key = `m|${item.examId}|${item.studentId}|${item.subject}`;
+      } else if (item.kind === 'internal_breakdown') {
+        key = `b|${item.examId}|${item.studentId}|${item.subject}`;
+      } else if (item.kind === 'student_remark') {
+        key = `r|${item.examId}|${item.studentId}|${item.subject ?? ''}`;
+      }
+      if (key && keyToIdx.has(key)) {
+        deduped[keyToIdx.get(key)!] = item;
+      } else {
+        if (key) keyToIdx.set(key, deduped.length);
+        deduped.push(item);
+      }
+    }
+
+    dispatchMarkDeltasNow(deduped, snap);
+  }, [dispatchMarkDeltasNow]);
+
+  flushBeforeNavigateRef.current = flushBufferedMarkDeltas;
+
+  const sendInstantMarkDeltas = useCallback(
+    (deltas: MarkDeltaItem[], nextStudentsSnapshot?: StudentReportRow[]) => {
+      if (!deltas || deltas.length === 0) return;
+      skipNextFullBackendPostRef.current = true;
+      setSheetsSyncStatus('syncing');
+
+      const isCurrentlyOnline =
+        typeof navigator === 'undefined' ? true : navigator.onLine;
+      const canMicroBatch =
+        isCurrentlyOnline &&
+        deltas.length <= 2 &&
+        deltas.every(
+          (d) =>
+            d.kind === 'subject_mark' ||
+            d.kind === 'internal_breakdown' ||
+            d.kind === 'student_remark'
+        );
+
+      if (canMicroBatch) {
+        pendingMicroDeltasRef.current.push(...deltas);
+        if (nextStudentsSnapshot) {
+          pendingMicroSnapshotRef.current = nextStudentsSnapshot;
+        }
+        if (microDeltaTimerRef.current) {
+          clearTimeout(microDeltaTimerRef.current);
+        }
+        microDeltaTimerRef.current = setTimeout(() => {
+          microDeltaTimerRef.current = null;
+          flushBufferedMarkDeltas();
+        }, 1200);
+        return;
+      }
+
+      flushBufferedMarkDeltas();
+      dispatchMarkDeltasNow(deltas, nextStudentsSnapshot);
+    },
+    [dispatchMarkDeltasNow, flushBufferedMarkDeltas]
   );
 
   const flushPendingBackendSaves = useCallback(async () => {
+    flushBufferedMarkDeltas();
     if (serverSaveTimerRef.current) {
       clearTimeout(serverSaveTimerRef.current);
       serverSaveTimerRef.current = null;
@@ -1643,20 +2241,25 @@ export default function SchoolErpPage({
         version: 1,
         initialized: true,
         updatedAt: stateUpdatedAtRef.current || Date.now(),
+        academicSession: academicSessionRef.current,
         selectedClass: selectedClassRef.current,
         selectedExam: selectedExamRef.current,
+        liveExamId: liveExamIdRef.current,
         classes: classesRef.current,
         examConfigs: examConfigsRef.current,
         students: studentsRef.current,
         examMarksStore: examMarksStoreRef.current,
         examBreakdownsStore: examBreakdownsStoreRef.current,
+        examRemarksStore: examRemarksStoreRef.current,
+        reportCardTemplates: reportCardTemplatesRef.current,
+        examTemplateAssignments: examTemplateAssignmentsRef.current,
       };
       persistToBackend(snapshot, true);
     }
     while (pendingBackendSavesRef.current.size > 0) {
       await Promise.allSettled(Array.from(pendingBackendSavesRef.current));
     }
-  }, [persistToBackend]);
+  }, [persistToBackend, flushBufferedMarkDeltas]);
 
   // 1. Hydrate once from localStorage AND /api/erp-state?fresh=1 without ever overwriting saved data with defaults
   useEffect(() => {
@@ -1673,33 +2276,53 @@ export default function SchoolErpPage({
           : defaultErpState.classes;
       const effectiveProfile = resolvedTeacherProfile ?? teacherProfileRef.current;
 
-      // For teachers on initial mount, if server's active exam (e.g. PT-2) has zero visible subjects
-      // for their mapping (e.g. Computer Science in Classes 6-8), switch initial view to an exam that has them (e.g. SA-1).
+      // For teachers on initial mount, automatically open the Live Exam (or best exam with visible subjects)
+      const resolvedLiveExam = resolveLiveExamId({
+        liveExamId: state.liveExamId,
+        selectedExam: state.selectedExam,
+        examConfigs: state.examConfigs,
+      });
+      const resolvedLiveCoScholastic = Array.isArray(state.liveCoScholasticExamIds)
+        ? state.liveCoScholasticExamIds
+        : undefined;
       let effectiveExam = state.selectedExam;
       let preparedStudents = state.students;
       let preparedMarksStore = state.examMarksStore;
       let preparedBreakdownsStore = state.examBreakdownsStore;
+      let preparedRemarksStore = state.examRemarksStore || {};
 
       if (userRole === 'teacher' && !userPickedExamBeforeReadyRef.current) {
-        const examIds = Object.keys(state.examConfigs || {});
-        const bestExam = resolveInitialTeacherExam({
-          preferredExam: state.selectedExam,
-          examIds,
-          allSections: getSectionNames(resolvedClasses),
-          profile: effectiveProfile,
-          getSubjectsForExamAndSection: (exId, sec) => {
-            const rawCfg = state.examConfigs?.[exId];
-            if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
-            const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
-            const subs = isPtExam(rawCfg.code || exId) && !hasCsInPtExam(sec)
-              ? eff.subjects.filter((s) => {
-                  const lower = s.name.trim().toLowerCase();
-                  return lower !== 'computer science' && lower !== 'cs';
-                })
-              : eff.subjects;
-            return subs.map((s) => s.name);
-          },
-        });
+        let bestExam = state.selectedExam;
+        if (isCoScholasticSpecialist(effectiveProfile)) {
+          bestExam = resolveInitialSpecialistExam({
+            preferredExam: state.selectedExam,
+            liveExamId: resolvedLiveExam,
+            liveCoScholasticExamIds: resolvedLiveCoScholastic,
+            examConfigs: state.examConfigs,
+          });
+        } else {
+          const examIds = Object.keys(state.examConfigs || {});
+          bestExam = resolveInitialTeacherExam({
+            preferredExam: resolvedLiveExam,
+            examIds,
+            allSections: getSectionNames(resolvedClasses),
+            profile: effectiveProfile,
+            getSubjectsForExamAndSection: (exId, sec) => {
+              const rawCfg = state.examConfigs?.[exId];
+              if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
+              const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
+              const subs =
+                isPtExam(rawCfg.code || exId) &&
+                !hasCsInPtExam(sec, getGradeForSection(resolvedClasses, sec))
+                  ? eff.subjects.filter((s) => {
+                    const lower = s.name.trim().toLowerCase();
+                    return lower !== 'computer science' && lower !== 'cs';
+                  })
+                : eff.subjects;
+              return subs.map((s) => s.name);
+            },
+          });
+        }
         if (bestExam && bestExam !== state.selectedExam) {
           const switched = switchExamState({
             students: state.students,
@@ -1709,11 +2332,13 @@ export default function SchoolErpPage({
             initialConfigs: INITIAL_EXAM_CONFIGS,
             examMarksStore: state.examMarksStore,
             examBreakdownsStore: state.examBreakdownsStore,
+            examRemarksStore: state.examRemarksStore,
           });
           effectiveExam = bestExam;
           preparedStudents = switched.nextRoster;
           preparedMarksStore = switched.nextMarksStore;
           preparedBreakdownsStore = switched.nextBreakdownsStore;
+          preparedRemarksStore = switched.nextRemarksStore;
         }
       }
 
@@ -1732,9 +2357,11 @@ export default function SchoolErpPage({
       // Ensure active exam marks and breakdowns from examMarksStore/examBreakdownsStore are synchronized onto students
       const activeExamMarks = preparedMarksStore?.[effectiveExam] || {};
       const activeExamBds = preparedBreakdownsStore?.[effectiveExam] || {};
+      const activeExamRems = preparedRemarksStore?.[effectiveExam];
       const syncedStudents = preparedStudents.map((st) => {
         const storedMarks = activeExamMarks[st.id];
         const storedBds = activeExamBds[st.id];
+        const storedRem = activeExamRems ? activeExamRems[st.id] : undefined;
         const nextMarks = storedMarks ? { ...st.marks, ...storedMarks } : { ...st.marks };
         const nextBds: Record<string, SubjectBreakdown> = storedBds
           ? { ...storedBds }
@@ -1748,109 +2375,227 @@ export default function SchoolErpPage({
           ...st,
           marks: nextMarks,
           breakdowns: nextBds,
+          ...(activeExamRems !== undefined
+            ? {
+                customRemarks: storedRem?.customRemarks ?? '',
+                subjectRemarks: storedRem?.subjectRemarks
+                  ? { ...storedRem.subjectRemarks }
+                  : {},
+              }
+            : {}),
         };
       });
 
+      const resolvedReportCardTemplates =
+        Array.isArray(state.reportCardTemplates) && state.reportCardTemplates.length > 0
+          ? state.reportCardTemplates
+          : reportCardTemplatesRef.current;
+      const resolvedExamTemplateAssignments = state.examTemplateAssignments || {};
+
       stateUpdatedAtRef.current = state.updatedAt || Date.now();
+      serverBaseUpdatedAtRef.current = state.updatedAt || 0;
       lastSyncedSnapshotRef.current = {
         selectedClass: effectiveSelectedClass,
         selectedExam: effectiveExam,
+        liveExamId: resolvedLiveExam,
+        liveCoScholasticExamIds: resolvedLiveCoScholastic,
         classes: resolvedClasses,
         examConfigs: state.examConfigs,
         students: syncedStudents,
         examMarksStore: preparedMarksStore,
         examBreakdownsStore: preparedBreakdownsStore,
+        examRemarksStore: preparedRemarksStore,
+        reportCardTemplates: resolvedReportCardTemplates,
+        examTemplateAssignments: resolvedExamTemplateAssignments,
       };
       setClasses(resolvedClasses);
       setExamConfigs(state.examConfigs);
       setStudents(syncedStudents);
       setExamMarksStore(preparedMarksStore);
       setExamBreakdownsStore(preparedBreakdownsStore);
+      setExamRemarksStore(preparedRemarksStore);
+      setReportCardTemplates(resolvedReportCardTemplates);
+      setExamTemplateAssignments(resolvedExamTemplateAssignments);
+      setLiveExamId(resolvedLiveExam);
+      setLiveCoScholasticExamIds(resolvedLiveCoScholastic);
+      if (typeof state.academicSession === 'string' && state.academicSession.trim()) {
+        setAcademicSession(state.academicSession.trim());
+        academicSessionRef.current = state.academicSession.trim();
+      }
       setSelectedExam(effectiveExam);
       setExportExam(effectiveExam);
       setSelectedClass(effectiveSelectedClass);
       setExportClass(effectiveSelectedClass);
       selectedExamRef.current = effectiveExam;
+      liveExamIdRef.current = resolvedLiveExam;
+      liveCoScholasticExamIdsRef.current = resolvedLiveCoScholastic;
       selectedClassRef.current = effectiveSelectedClass;
       classesRef.current = resolvedClasses;
       studentsRef.current = syncedStudents;
       examConfigsRef.current = state.examConfigs;
       examMarksStoreRef.current = preparedMarksStore;
       examBreakdownsStoreRef.current = preparedBreakdownsStore;
+      examRemarksStoreRef.current = preparedRemarksStore;
+      reportCardTemplatesRef.current = resolvedReportCardTemplates;
+      examTemplateAssignmentsRef.current = resolvedExamTemplateAssignments;
     };
 
-    const rawStorage: Record<string, string | null> = {
-      [SVA_STORAGE_KEYS.INIT_FLAG]: localStorage.getItem(SVA_STORAGE_KEYS.INIT_FLAG),
-      [SVA_STORAGE_KEYS.CLASSES]: localStorage.getItem(SVA_STORAGE_KEYS.CLASSES),
-      [SVA_STORAGE_KEYS.STUDENTS]: localStorage.getItem(SVA_STORAGE_KEYS.STUDENTS),
-      [SVA_STORAGE_KEYS.EXAM_MARKS_STORE]: localStorage.getItem(SVA_STORAGE_KEYS.EXAM_MARKS_STORE),
-      [SVA_STORAGE_KEYS.EXAM_BREAKDOWNS_STORE]: localStorage.getItem(SVA_STORAGE_KEYS.EXAM_BREAKDOWNS_STORE),
-      [SVA_STORAGE_KEYS.EXAM_CONFIGS]: localStorage.getItem(SVA_STORAGE_KEYS.EXAM_CONFIGS),
-      [SVA_STORAGE_KEYS.SELECTED_EXAM]: localStorage.getItem(SVA_STORAGE_KEYS.SELECTED_EXAM),
-      [SVA_STORAGE_KEYS.SELECTED_CLASS]: localStorage.getItem(SVA_STORAGE_KEYS.SELECTED_CLASS),
-      [SVA_STORAGE_KEYS.UPDATED_AT]: localStorage.getItem(SVA_STORAGE_KEYS.UPDATED_AT),
-    };
-    const localParsed = parseStoredErpState(rawStorage, defaultErpState, SVA_ALL_CLASSES);
+    // Remember only lightweight UI view filter preferences from browser storage;
+    // school records ALWAYS come exclusively from the School Server SQLite database.
+    let preferredBrowserClass: string | null = null;
+    let preferredBrowserExam: string | null = null;
+    try {
+      preferredBrowserClass = localStorage.getItem(SVA_STORAGE_KEYS.SELECTED_CLASS);
+      preferredBrowserExam = localStorage.getItem(SVA_STORAGE_KEYS.SELECTED_EXAM);
+    } catch {}
+
+    // If authoritative server state was already handed to us at login/boot, apply local UI view filters immediately without firing a duplicate /api/erp-state?fresh=1 request
+    if (hasInitialServerStateRef.current) {
+      let stateToApply = initialPreparedState;
+      const isInitSpecialist =
+        userRole === 'teacher' && isCoScholasticSpecialist(teacherProfileRef.current);
+      const validSection =
+        preferredBrowserClass &&
+        ((isInitSpecialist && preferredBrowserClass === 'all') ||
+          (getSectionNames(initialPreparedState.classes).includes(preferredBrowserClass) &&
+            (userRole === 'admin' ||
+              canUserViewSection(preferredBrowserClass, userRole, teacherProfileRef.current))))
+          ? preferredBrowserClass
+          : initialPreparedState.selectedClass;
+      const validExam =
+        preferredBrowserExam &&
+        initialPreparedState.examConfigs?.[preferredBrowserExam] &&
+        (!isInitSpecialist ||
+          !isPtExam(
+            initialPreparedState.examConfigs[preferredBrowserExam]?.code || preferredBrowserExam
+          ))
+          ? preferredBrowserExam
+          : initialPreparedState.selectedExam;
+      if (validExam !== stateToApply.selectedExam) {
+        const switched = switchExamState({
+          students: stateToApply.students,
+          currentExam: stateToApply.selectedExam,
+          targetExam: validExam,
+          examConfigs: stateToApply.examConfigs,
+          initialConfigs: INITIAL_EXAM_CONFIGS,
+          examMarksStore: stateToApply.examMarksStore,
+          examBreakdownsStore: stateToApply.examBreakdownsStore,
+          examRemarksStore: stateToApply.examRemarksStore,
+        });
+        stateToApply = {
+          ...stateToApply,
+          selectedExam: validExam,
+          selectedClass: validSection,
+          students: switched.nextRoster,
+          examMarksStore: switched.nextMarksStore,
+          examBreakdownsStore: switched.nextBreakdownsStore,
+          examRemarksStore: switched.nextRemarksStore,
+        };
+        applyHydratedState(stateToApply, teacherProfileRef.current);
+      } else if (validSection !== stateToApply.selectedClass) {
+        selectedClassRef.current = validSection;
+        lastSyncedSnapshotRef.current = {
+          ...lastSyncedSnapshotRef.current,
+          selectedClass: validSection,
+        };
+        setSelectedClass(validSection);
+        setExportClass(validSection);
+      }
+      writeStateToLocalStorage(stateToApply);
+      setSheetsSyncStatus('synced');
+      isStorageReadyRef.current = true;
+      setIsStorageReady(true);
+      return;
+    }
 
     (async () => {
       await Promise.resolve();
       if (cancelled) return;
 
-      // Pre-hydrate immediately if initialErpState wasn't provided but localStorage has saved data
-      if (
-        !hasInitialServerStateRef.current &&
-        localParsed.hasSavedData &&
-        localParsed.state &&
-        !dirtyBeforeReadyRef.current
-      ) {
-        applyHydratedState(localParsed.state);
-      }
-
       let remoteState: PersistedErpState | null = null;
+      let serverResponded = false;
       let freshTeacherProfile: TeacherProfile | null | undefined = undefined;
       try {
-        const res = await fetch('/api/erp-state?fresh=1', {
-          cache: 'no-store',
-          headers: { ...getAdminAuthHeaders() },
+        // Reuse the in-flight slim /api/erp-state fetch already started by AuthGateShell (with ETag support)
+        const prefetched = await prefetchErpState(userRole, username || userRole, {
+          slim: activeTabRef.current !== 'reportcards',
         });
-        if (res.ok) {
-          const payload = await res.json();
+        if (prefetched.ok) {
+          if (
+            !prefetched.templatesOmitted &&
+            Array.isArray(prefetched.state?.reportCardTemplates) &&
+            prefetched.state.reportCardTemplates.length > 0
+          ) {
+            templatesLoadedFromServerRef.current = true;
+          }
+          if (prefetched.etag) lastErpStateEtagRef.current = prefetched.etag;
+          serverResponded = true;
           if (userRole === 'teacher') {
-            if (payload?.teacherProfile === null) {
+            if (prefetched.teacherRemoved) {
               setStoredTeacherProfile(null);
               showToast('Your account access was removed by Admin.');
               onLogoutRef.current?.();
               return;
             }
-            if (payload?.teacherProfile) {
-              freshTeacherProfile = payload.teacherProfile as TeacherProfile;
+            if (prefetched.teacherProfile) {
+              freshTeacherProfile = prefetched.teacherProfile;
               setTeacherProfile(freshTeacherProfile);
               teacherProfileRef.current = freshTeacherProfile;
               setStoredTeacherProfile(freshTeacherProfile);
             }
           }
-          if (payload?.exists && payload?.state?.initialized) {
-            remoteState = payload.state as PersistedErpState;
+          if (prefetched.state && prefetched.state.initialized) {
+            remoteState = prefetched.state;
           }
           setSheetsSyncStatus('synced');
           setLastSyncTime(
-            new Date().toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-            })
+            prefetched.lastSyncedAt ||
+              new Date().toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })
           );
+        } else {
+          setSheetsSyncStatus('error');
         }
-      } catch {}
+      } catch {
+        setSheetsSyncStatus('error');
+      }
 
       if (cancelled) return;
 
       if (!dirtyBeforeReadyRef.current) {
-        // Server state is strictly authoritative whenever initialized so DevTools localStorage tampering or stale teacher cache can never overwrite Admin config/marks
-        const authoritative =
+        // School Server SQLite DB is strictly the sole authoritative data source.
+        // Browser storage never supplies or overrides school records.
+        const baseAuthoritative =
           remoteState && remoteState.initialized
             ? remoteState
-            : pickAuthoritativeState(localParsed.state, remoteState) || defaultErpState;
+            : createDefaultErpState(
+                INITIAL_EXAM_CONFIGS,
+                (await import('@/lib/sva-students-data')).ALL_SVA_STUDENTS,
+                getDefaultClassNumberForSection
+              );
+        const resolvedProfileForHydrate = freshTeacherProfile ?? teacherProfileRef.current;
+        const isHydrateSpecialist =
+          userRole === 'teacher' && isCoScholasticSpecialist(resolvedProfileForHydrate);
+        const authoritative: PersistedErpState = {
+          ...baseAuthoritative,
+          selectedClass:
+            preferredBrowserClass &&
+            ((isHydrateSpecialist && preferredBrowserClass === 'all') ||
+              getSectionNames(baseAuthoritative.classes).includes(preferredBrowserClass))
+              ? preferredBrowserClass
+              : baseAuthoritative.selectedClass,
+          selectedExam:
+            preferredBrowserExam &&
+            baseAuthoritative.examConfigs?.[preferredBrowserExam] &&
+            (!isHydrateSpecialist ||
+              !isPtExam(
+                baseAuthoritative.examConfigs[preferredBrowserExam]?.code || preferredBrowserExam
+              ))
+              ? preferredBrowserExam
+              : baseAuthoritative.selectedExam,
+        };
         if (authoritative) {
           let stateToApply = authoritative;
           const pickedExam = userPickedExamBeforeReadyRef.current;
@@ -1863,6 +2608,7 @@ export default function SchoolErpPage({
               initialConfigs: INITIAL_EXAM_CONFIGS,
               examMarksStore: authoritative.examMarksStore,
               examBreakdownsStore: authoritative.examBreakdownsStore,
+              examRemarksStore: authoritative.examRemarksStore,
             });
             stateToApply = {
               ...authoritative,
@@ -1870,6 +2616,7 @@ export default function SchoolErpPage({
               students: switched.nextRoster,
               examMarksStore: switched.nextMarksStore,
               examBreakdownsStore: switched.nextBreakdownsStore,
+              examRemarksStore: switched.nextRemarksStore,
             };
           }
           const pickedClass = userPickedClassBeforeReadyRef.current;
@@ -1879,15 +2626,14 @@ export default function SchoolErpPage({
           applyHydratedState(stateToApply, freshTeacherProfile);
           writeStateToLocalStorage(stateToApply);
 
-          if (
-            userRole === 'admin' &&
-            (!remoteState || authoritative.updatedAt > (remoteState.updatedAt || 0))
-          ) {
-            persistToBackend(authoritative, true);
+          // On first-ever empty server DB boot, Admin seeds the initial school structure into SQLite once
+          if (userRole === 'admin' && serverResponded && !remoteState) {
+            persistToBackend(authoritative, true, { dirtyExams: ['*'] });
           }
         }
       }
 
+      skipInitialMountSyncRef.current = true;
       isStorageReadyRef.current = true;
       setIsStorageReady(true);
     })();
@@ -1895,57 +2641,146 @@ export default function SchoolErpPage({
     return () => {
       cancelled = true;
     };
-  }, [defaultErpState, writeStateToLocalStorage, persistToBackend, userRole, showToast]);
+  }, [defaultErpState, initialPreparedState, writeStateToLocalStorage, persistToBackend, userRole, username, showToast]);
 
-  // Flush any queued server-side Google Sheet pushes
+  // Local School Server SQLite WAL persists immediately on every /api/marks and /api/erp-state write.
   const flushPendingGoogleSheetSync = useCallback(async (): Promise<boolean> => {
-    if (isSheetSyncRunningRef.current) return true;
-    const fullNeeded = needsFullSheetSyncRef.current;
-    const queuedExams = Array.from(pendingSheetExamsRef.current);
+    needsFullSheetSyncRef.current = false;
+    pendingSheetExamsRef.current.clear();
+    return true;
+  }, []);
 
-    isSheetSyncRunningRef.current = true;
-    try {
-      const res = await fetch('/api/sync-status', {
-        method: fullNeeded || queuedExams.length > 0 ? 'POST' : 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAdminAuthHeaders(),
-        },
-        ...(fullNeeded || queuedExams.length > 0
-          ? {
-              body: JSON.stringify({
-                gasUrl: getStoredGasUrl(),
-                examIds: queuedExams,
-                fullSync: fullNeeded,
-                awaitResult: true,
-              }),
-            }
-          : {}),
-      });
-      if (!res.ok) return true;
-      const snap = await res.json().catch(() => null);
-      if (snap?.status === 'synced') {
-        needsFullSheetSyncRef.current = false;
-        pendingSheetExamsRef.current.clear();
-        setSheetsSyncStatus('synced');
-        if (snap.lastSyncedAt) setLastSyncTime(snap.lastSyncedAt);
-        return true;
-      }
-      if (snap?.status === 'syncing') {
-        setSheetsSyncStatus('syncing');
-        return false;
-      }
-      if (snap?.status === 'error') {
-        setSheetsSyncStatus('error');
-        return false;
-      }
-      return true;
-    } catch {
-      return false;
-    } finally {
-      isSheetSyncRunningRef.current = false;
+  // Soft-refresh latest school state from SQLite WAL in place (preserving current UI filters and without reload)
+  const handleSoftRefreshFromServer = useCallback(async () => {
+    if (
+      serverSaveTimerRef.current ||
+      microDeltaTimerRef.current ||
+      pendingMicroDeltasRef.current.length > 0 ||
+      pendingBackendSavesRef.current.size > 0 ||
+      pendingDeltasCountRef.current > 0 ||
+      failedSaveDeltasRef.current.length > 0 ||
+      hasFailedFullSaveRef.current
+    ) {
+      return;
     }
-  }, [setSheetsSyncStatus, setLastSyncTime]);
+    try {
+      const res = await fetch('/api/erp-state?fresh=1', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { ...getAdminAuthHeaders() },
+      });
+      if (!res.ok) return;
+      const refreshedEtag = res.headers.get('etag');
+      if (refreshedEtag) lastErpStateEtagRef.current = refreshedEtag;
+      const payload = await res.json().catch(() => null);
+      if (!payload?.exists || !payload?.state?.initialized) return;
+      const remote = payload.state as PersistedErpState;
+      const resolvedClasses =
+        Array.isArray(remote.classes) && remote.classes.length > 0
+          ? remote.classes
+          : classesRef.current;
+      const currentExamId = selectedExamRef.current;
+      const nextConfigs =
+        remote.examConfigs && Object.keys(remote.examConfigs).length > 0
+          ? remote.examConfigs
+          : examConfigsRef.current;
+      const nextMarksStore = remote.examMarksStore || {};
+      const nextBreakdownsStore = remote.examBreakdownsStore || {};
+      const nextRemarksStore = remote.examRemarksStore || {};
+      const activeExamMarks = nextMarksStore[currentExamId] || {};
+      const activeExamBds = nextBreakdownsStore[currentExamId] || {};
+      const activeExamRems = nextRemarksStore[currentExamId];
+
+      const syncedStudents = (remote.students || []).map((st) => {
+        const storedMarks = activeExamMarks[st.id];
+        const storedBds = activeExamBds[st.id];
+        const storedRem = activeExamRems ? activeExamRems[st.id] : undefined;
+        const nextMarks = storedMarks ? { ...st.marks, ...storedMarks } : { ...st.marks };
+        const nextBds: Record<string, SubjectBreakdown> = storedBds
+          ? { ...storedBds }
+          : { ...(st.breakdowns || {}) };
+        for (const [subKey, val] of Object.entries(nextMarks)) {
+          if (val === null || val === undefined) {
+            delete nextBds[subKey];
+          }
+        }
+        return {
+          ...st,
+          marks: nextMarks,
+          breakdowns: nextBds,
+          ...(activeExamRems !== undefined
+            ? {
+                customRemarks: storedRem?.customRemarks ?? '',
+                subjectRemarks: storedRem?.subjectRemarks
+                  ? { ...storedRem.subjectRemarks }
+                  : {},
+              }
+            : {}),
+        };
+      });
+
+      const resolvedLiveExam = resolveLiveExamId({
+        liveExamId: remote.liveExamId,
+        selectedExam: currentExamId,
+        examConfigs: nextConfigs,
+      });
+      const resolvedLiveCoScholastic = Array.isArray(remote.liveCoScholasticExamIds)
+        ? remote.liveCoScholasticExamIds
+        : undefined;
+
+      stateUpdatedAtRef.current = remote.updatedAt || Date.now();
+      serverBaseUpdatedAtRef.current = remote.updatedAt || 0;
+      lastSyncedSnapshotRef.current = {
+        selectedClass: selectedClassRef.current,
+        selectedExam: currentExamId,
+        liveExamId: resolvedLiveExam,
+        liveCoScholasticExamIds: resolvedLiveCoScholastic,
+        classes: resolvedClasses,
+        examConfigs: nextConfigs,
+        students: syncedStudents,
+        examMarksStore: nextMarksStore,
+        examBreakdownsStore: nextBreakdownsStore,
+        examRemarksStore: nextRemarksStore,
+        reportCardTemplates:
+          Array.isArray(remote.reportCardTemplates) && remote.reportCardTemplates.length > 0
+            ? remote.reportCardTemplates
+            : reportCardTemplatesRef.current,
+        examTemplateAssignments:
+          remote.examTemplateAssignments || examTemplateAssignmentsRef.current,
+      };
+      classesRef.current = resolvedClasses;
+      examConfigsRef.current = nextConfigs;
+      studentsRef.current = syncedStudents;
+      examMarksStoreRef.current = nextMarksStore;
+      examBreakdownsStoreRef.current = nextBreakdownsStore;
+      examRemarksStoreRef.current = nextRemarksStore;
+      liveExamIdRef.current = resolvedLiveExam;
+      liveCoScholasticExamIdsRef.current = resolvedLiveCoScholastic;
+      setClasses(resolvedClasses);
+      setExamConfigs(nextConfigs);
+      setStudents(syncedStudents);
+      setExamMarksStore(nextMarksStore);
+      setExamBreakdownsStore(nextBreakdownsStore);
+      setExamRemarksStore(nextRemarksStore);
+      setLiveExamId(resolvedLiveExam);
+      setLiveCoScholasticExamIds(resolvedLiveCoScholastic);
+      if (typeof remote.academicSession === 'string' && remote.academicSession.trim()) {
+        academicSessionRef.current = remote.academicSession.trim();
+        setAcademicSession(remote.academicSession.trim());
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          Object.values(SVA_STORAGE_KEYS)
+            .filter((k) => k !== SVA_STORAGE_KEYS.SELECTED_CLASS && k !== SVA_STORAGE_KEYS.SELECTED_EXAM)
+            .forEach((k) => localStorage.removeItem(k));
+        } catch {}
+      }
+    } catch {
+      // Non-fatal soft refresh error
+    }
+  }, []);
+
+  handleSoftRefreshFromServerRef.current = handleSoftRefreshFromServer;
 
   // 1b. Automatic 10-second bidirectional sync between Admin, Teachers, and Google Sheets
   useEffect(() => {
@@ -1959,7 +2794,10 @@ export default function SchoolErpPage({
       resolvedExamConfigs: Record<string, ExamConfig>,
       currentRoster: StudentReportRow[],
       currentMarksStore: ExamMarksStore,
-      currentBreakdownsStore: ExamBreakdownsStore
+      currentBreakdownsStore: ExamBreakdownsStore,
+      currentRemarksStore: ExamRemarksStore,
+      currentLiveExamId: string,
+      currentLiveCoScholasticExamIds?: string[]
     ) => {
       setTeacherProfile(nextProfile);
       teacherProfileRef.current = nextProfile;
@@ -1967,29 +2805,38 @@ export default function SchoolErpPage({
 
       const allSections = getSectionNames(resolvedClasses);
       const examIds = Object.keys(resolvedExamConfigs || {});
-      const bestExam = resolveInitialTeacherExam({
-        preferredExam: selectedExamRef.current,
-        examIds,
-        allSections,
-        profile: nextProfile,
-        getSubjectsForExamAndSection: (exId, sec) => {
-          const rawCfg = resolvedExamConfigs?.[exId];
-          if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
-          const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
-          const subs =
-            isPtExam(rawCfg.code || exId) && !hasCsInPtExam(sec)
-              ? eff.subjects.filter((s) => {
-                  const lower = s.name.trim().toLowerCase();
-                  return lower !== 'computer science' && lower !== 'cs';
-                })
-              : eff.subjects;
-          return subs.map((s) => s.name);
-        },
-      });
+      const bestExam = isCoScholasticSpecialist(nextProfile)
+        ? resolveInitialSpecialistExam({
+            preferredExam: selectedExamRef.current,
+            liveExamId: currentLiveExamId,
+            liveCoScholasticExamIds: currentLiveCoScholasticExamIds,
+            examConfigs: resolvedExamConfigs,
+          })
+        : resolveInitialTeacherExam({
+            preferredExam: currentLiveExamId || selectedExamRef.current,
+            examIds,
+            allSections,
+            profile: nextProfile,
+            getSubjectsForExamAndSection: (exId, sec) => {
+              const rawCfg = resolvedExamConfigs?.[exId];
+              if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
+              const eff = getEffectiveExamConfigForClass(rawCfg, sec, resolvedClasses);
+              const subs =
+                isPtExam(rawCfg.code || exId) &&
+                !hasCsInPtExam(sec, getGradeForSection(resolvedClasses, sec))
+                  ? eff.subjects.filter((s) => {
+                      const lower = s.name.trim().toLowerCase();
+                      return lower !== 'computer science' && lower !== 'cs';
+                    })
+                  : eff.subjects;
+              return subs.map((s) => s.name);
+            },
+          });
 
       let activeRoster = currentRoster;
       let activeMarksStore = currentMarksStore;
       let activeBreakdownsStore = currentBreakdownsStore;
+      let activeRemarksStore = currentRemarksStore;
       const targetExam =
         bestExam && resolvedExamConfigs?.[bestExam] ? bestExam : selectedExamRef.current;
 
@@ -2002,16 +2849,20 @@ export default function SchoolErpPage({
           initialConfigs: INITIAL_EXAM_CONFIGS,
           examMarksStore: currentMarksStore,
           examBreakdownsStore: currentBreakdownsStore,
+          examRemarksStore: currentRemarksStore,
         });
         activeRoster = switched.nextRoster;
         activeMarksStore = switched.nextMarksStore;
         activeBreakdownsStore = switched.nextBreakdownsStore;
+        activeRemarksStore = switched.nextRemarksStore;
         setStudents(activeRoster);
         setExamMarksStore(activeMarksStore);
         setExamBreakdownsStore(activeBreakdownsStore);
+        setExamRemarksStore(activeRemarksStore);
         studentsRef.current = activeRoster;
         examMarksStoreRef.current = activeMarksStore;
         examBreakdownsStoreRef.current = activeBreakdownsStore;
+        examRemarksStoreRef.current = activeRemarksStore;
         setSelectedExam(targetExam);
         setExportExam(targetExam);
         selectedExamRef.current = targetExam;
@@ -2028,9 +2879,32 @@ export default function SchoolErpPage({
         (rawExamCfg?.subjects || SVA_SUBJECTS).map((s) => s.name)
       );
 
+      if (isCoScholasticSpecialist(nextProfile)) {
+        lastSyncedSnapshotRef.current = {
+          ...lastSyncedSnapshotRef.current,
+          selectedClass: targetSection,
+          selectedExam: targetExam,
+          liveExamId: currentLiveExamId,
+          liveCoScholasticExamIds: currentLiveCoScholasticExamIds,
+          classes: resolvedClasses,
+          examConfigs: resolvedExamConfigs,
+          students: activeRoster,
+          examMarksStore: activeMarksStore,
+          examBreakdownsStore: activeBreakdownsStore,
+          examRemarksStore: activeRemarksStore,
+        };
+        selectedClassRef.current = targetSection;
+        setSelectedClass(targetSection);
+        setExportClass(targetSection);
+        setSelectedRemarkScope('co_scholastic_assigned');
+        showToast('Updated permissions from Admin');
+        return;
+      }
+
       const effCfg = getEffectiveExamConfigForClass(rawExamCfg, targetSection, resolvedClasses);
       const effSubjectNames = (
-        isPtExam(rawExamCfg?.code || targetExam) && !hasCsInPtExam(targetSection)
+        isPtExam(rawExamCfg?.code || targetExam) &&
+        !hasCsInPtExam(targetSection, getGradeForSection(resolvedClasses, targetSection))
           ? effCfg.subjects.filter((s) => {
               const lower = s.name.trim().toLowerCase();
               return lower !== 'computer science' && lower !== 'cs';
@@ -2053,11 +2927,14 @@ export default function SchoolErpPage({
         ...lastSyncedSnapshotRef.current,
         selectedClass: targetSection,
         selectedExam: targetExam,
+        liveExamId: currentLiveExamId,
+        liveCoScholasticExamIds: currentLiveCoScholasticExamIds,
         classes: resolvedClasses,
         examConfigs: resolvedExamConfigs,
         students: activeRoster,
         examMarksStore: activeMarksStore,
         examBreakdownsStore: activeBreakdownsStore,
+        examRemarksStore: activeRemarksStore,
       };
       selectedClassRef.current = targetSection;
       setSelectedClass(targetSection);
@@ -2079,28 +2956,62 @@ export default function SchoolErpPage({
         const sheetOk = await flushPendingGoogleSheetSync();
         if (!isMounted) return;
 
-        // 2. Pull authoritative ERP state + user permissions unless local changes are in-flight
+        // 2. Pull authoritative ERP state + user permissions unless local changes are in-flight or queued offline
         if (
           serverSaveTimerRef.current ||
+          microDeltaTimerRef.current ||
+          pendingMicroDeltasRef.current.length > 0 ||
           pendingBackendSavesRef.current.size > 0 ||
-          pendingDeltasCountRef.current > 0
+          pendingDeltasCountRef.current > 0 ||
+          failedSaveDeltasRef.current.length > 0 ||
+          hasFailedFullSaveRef.current
         ) {
           return;
         }
 
-        const res = await fetch('/api/erp-state?fresh=1', {
+        const conditionalHeaders: Record<string, string> = {
+          ...getAdminAuthHeaders(),
+        };
+        if (lastErpStateEtagRef.current) {
+          conditionalHeaders['If-None-Match'] = lastErpStateEtagRef.current;
+        }
+        const useSlimPoll = activeTabRef.current !== 'reportcards';
+        const pollParams = new URLSearchParams();
+        if (useSlimPoll) pollParams.set('slim', '1');
+        if (
+          userRole === 'admin' &&
+          !lastErpStateEtagRef.current &&
+          stateUpdatedAtRef.current > 0
+        ) {
+          pollParams.set('since', String(stateUpdatedAtRef.current));
+        }
+        const pollQs = pollParams.toString();
+        const pollUrl = pollQs ? `/api/erp-state?${pollQs}` : '/api/erp-state';
+
+        const res = await fetch(pollUrl, {
           cache: 'no-store',
-          headers: { ...getAdminAuthHeaders() },
+          headers: conditionalHeaders,
         });
+        if (res.status === 304) {
+          const notModifiedEtag = res.headers.get('etag');
+          if (notModifiedEtag) lastErpStateEtagRef.current = notModifiedEtag;
+          return;
+        }
         if (
           !res.ok ||
           !isMounted ||
           serverSaveTimerRef.current ||
+          microDeltaTimerRef.current ||
+          pendingMicroDeltasRef.current.length > 0 ||
           pendingBackendSavesRef.current.size > 0 ||
-          pendingDeltasCountRef.current > 0
+          pendingDeltasCountRef.current > 0 ||
+          failedSaveDeltasRef.current.length > 0 ||
+          hasFailedFullSaveRef.current
         ) {
           return;
         }
+        const freshEtag = res.headers.get('etag');
+        if (freshEtag) lastErpStateEtagRef.current = freshEtag;
         const payload = await res.json();
 
         // If teacher was deleted by Admin, terminate session cleanly
@@ -2116,6 +3027,9 @@ export default function SchoolErpPage({
         let resolvedRoster = studentsRef.current;
         let resolvedMarksStore = examMarksStoreRef.current;
         let resolvedBreakdownsStore = examBreakdownsStoreRef.current;
+        let resolvedRemarksStore = examRemarksStoreRef.current;
+        let resolvedLiveExamId = liveExamIdRef.current;
+        let resolvedLiveCoScholasticExamIds = liveCoScholasticExamIdsRef.current;
 
         const nextProfile =
           userRole === 'teacher' && payload?.teacherProfile
@@ -2128,9 +3042,70 @@ export default function SchoolErpPage({
         if (payload?.exists && payload?.state?.initialized) {
           const remote = payload.state as PersistedErpState;
           if ((remote.updatedAt || 0) > stateUpdatedAtRef.current) {
-            const keepExam = remote.examConfigs?.[selectedExamRef.current]
+            const remoteLiveExamId = resolveLiveExamId({
+              liveExamId: remote.liveExamId,
+              selectedExam: remote.selectedExam,
+              examConfigs: remote.examConfigs,
+            });
+            const remoteLiveCoScholastic = Array.isArray(remote.liveCoScholasticExamIds)
+              ? remote.liveCoScholasticExamIds
+              : undefined;
+            const effectiveProfile = nextProfile ?? teacherProfileRef.current;
+            const isSyncSpecialist =
+              userRole === 'teacher' && isCoScholasticSpecialist(effectiveProfile);
+            const prevLiveSaIds = resolveLiveCoScholasticExamIds({
+              liveCoScholasticExamIds: liveCoScholasticExamIdsRef.current,
+              liveExamId: liveExamIdRef.current,
+              examConfigs: examConfigsRef.current,
+            });
+            const nextLiveSaIds = resolveLiveCoScholasticExamIds({
+              liveCoScholasticExamIds: remoteLiveCoScholastic,
+              liveExamId: remoteLiveExamId,
+              examConfigs: remote.examConfigs,
+            });
+            const liveSaChangedByAdmin =
+              isSyncSpecialist &&
+              JSON.stringify(prevLiveSaIds) !== JSON.stringify(nextLiveSaIds);
+            const liveExamChangedByAdmin =
+              userRole === 'teacher' &&
+              !isSyncSpecialist &&
+              remoteLiveExamId !== liveExamIdRef.current &&
+              Boolean(remote.examConfigs?.[remoteLiveExamId]);
+            const nextRemoteClasses =
+              Array.isArray(remote.classes) && remote.classes.length > 0
+                ? remote.classes
+                : defaultErpState.classes;
+            const keepExam = isSyncSpecialist
+              ? resolveInitialSpecialistExam({
+                  preferredExam: selectedExamRef.current,
+                  liveExamId: remoteLiveExamId,
+                  liveCoScholasticExamIds: remoteLiveCoScholastic,
+                  examConfigs: remote.examConfigs,
+                })
+              : liveExamChangedByAdmin
+              ? resolveInitialTeacherExam({
+                  preferredExam: remoteLiveExamId,
+                  examIds: Object.keys(remote.examConfigs || {}),
+                  allSections: getSectionNames(nextRemoteClasses),
+                  profile: effectiveProfile,
+                  getSubjectsForExamAndSection: (exId, sec) => {
+                    const rawCfg = remote.examConfigs?.[exId];
+                    if (!rawCfg) return SVA_SUBJECTS.map((s) => s.name);
+                    const eff = getEffectiveExamConfigForClass(rawCfg, sec, nextRemoteClasses);
+                    const subs =
+                      isPtExam(rawCfg.code || exId) &&
+                      !hasCsInPtExam(sec, getGradeForSection(nextRemoteClasses, sec))
+                        ? eff.subjects.filter((s) => {
+                            const lower = s.name.trim().toLowerCase();
+                            return lower !== 'computer science' && lower !== 'cs';
+                          })
+                        : eff.subjects;
+                    return subs.map((s) => s.name);
+                  },
+                })
+              : remote.examConfigs?.[selectedExamRef.current]
               ? selectedExamRef.current
-              : remote.selectedExam;
+              : remoteLiveExamId;
             const switched = switchExamState({
               students: remote.students,
               currentExam: remote.selectedExam,
@@ -2139,17 +3114,17 @@ export default function SchoolErpPage({
               initialConfigs: INITIAL_EXAM_CONFIGS,
               examMarksStore: remote.examMarksStore,
               examBreakdownsStore: remote.examBreakdownsStore,
+              examRemarksStore: remote.examRemarksStore,
             });
-            resolvedClasses =
-              Array.isArray(remote.classes) && remote.classes.length > 0
-                ? remote.classes
-                : defaultErpState.classes;
+            resolvedClasses = nextRemoteClasses;
             resolvedExamConfigs = remote.examConfigs;
             resolvedRoster = switched.nextRoster;
             resolvedMarksStore = switched.nextMarksStore;
             resolvedBreakdownsStore = switched.nextBreakdownsStore;
+            resolvedRemarksStore = switched.nextRemarksStore;
+            resolvedLiveExamId = remoteLiveExamId;
+            resolvedLiveCoScholasticExamIds = remoteLiveCoScholastic;
 
-            const effectiveProfile = nextProfile ?? teacherProfileRef.current;
             const keepClass =
               userRole === 'teacher'
                 ? resolveInitialTeacherSection(
@@ -2167,40 +3142,87 @@ export default function SchoolErpPage({
             const mergedState: PersistedErpState = {
               ...remote,
               selectedExam: keepExam,
+              liveExamId: resolvedLiveExamId,
+              ...(resolvedLiveCoScholasticExamIds !== undefined
+                ? { liveCoScholasticExamIds: resolvedLiveCoScholasticExamIds }
+                : {}),
               selectedClass: keepClass,
               classes: resolvedClasses,
               students: resolvedRoster,
               examMarksStore: resolvedMarksStore,
               examBreakdownsStore: resolvedBreakdownsStore,
+              examRemarksStore: resolvedRemarksStore,
             };
 
+            const resolvedReportCardTemplates =
+              Array.isArray(remote.reportCardTemplates) && remote.reportCardTemplates.length > 0
+                ? remote.reportCardTemplates
+                : reportCardTemplatesRef.current;
+            const resolvedExamTemplateAssignments =
+              remote.examTemplateAssignments || examTemplateAssignmentsRef.current;
+
+            const examChangedBySync = keepExam !== selectedExamRef.current;
             stateUpdatedAtRef.current = remote.updatedAt || Date.now();
+            serverBaseUpdatedAtRef.current = remote.updatedAt || 0;
             lastSyncedSnapshotRef.current = {
               selectedClass: keepClass,
               selectedExam: keepExam,
+              liveExamId: resolvedLiveExamId,
+              liveCoScholasticExamIds: resolvedLiveCoScholasticExamIds,
               classes: resolvedClasses,
               examConfigs: resolvedExamConfigs,
               students: resolvedRoster,
               examMarksStore: resolvedMarksStore,
               examBreakdownsStore: resolvedBreakdownsStore,
+              examRemarksStore: resolvedRemarksStore,
+              reportCardTemplates: resolvedReportCardTemplates,
+              examTemplateAssignments: resolvedExamTemplateAssignments,
             };
             setClasses(resolvedClasses);
             setExamConfigs(resolvedExamConfigs);
             setStudents(resolvedRoster);
             setExamMarksStore(resolvedMarksStore);
             setExamBreakdownsStore(resolvedBreakdownsStore);
+            setExamRemarksStore(resolvedRemarksStore);
+            setReportCardTemplates(resolvedReportCardTemplates);
+            setExamTemplateAssignments(resolvedExamTemplateAssignments);
+            setLiveExamId(resolvedLiveExamId);
+            setLiveCoScholasticExamIds(resolvedLiveCoScholasticExamIds);
+            if (typeof mergedState.academicSession === 'string' && mergedState.academicSession.trim()) {
+              setAcademicSession(mergedState.academicSession.trim());
+              academicSessionRef.current = mergedState.academicSession.trim();
+            }
             setSelectedExam(keepExam);
             setExportExam(keepExam);
             setSelectedClass(keepClass);
             setExportClass(keepClass);
+            if (examChangedBySync || liveExamChangedByAdmin || liveSaChangedByAdmin) {
+              setUndoStack([]);
+              setRedoStack([]);
+            }
             selectedExamRef.current = keepExam;
+            liveExamIdRef.current = resolvedLiveExamId;
+            liveCoScholasticExamIdsRef.current = resolvedLiveCoScholasticExamIds;
             selectedClassRef.current = keepClass;
             classesRef.current = resolvedClasses;
             studentsRef.current = resolvedRoster;
             examConfigsRef.current = resolvedExamConfigs;
             examMarksStoreRef.current = resolvedMarksStore;
             examBreakdownsStoreRef.current = resolvedBreakdownsStore;
+            examRemarksStoreRef.current = resolvedRemarksStore;
+            reportCardTemplatesRef.current = resolvedReportCardTemplates;
+            examTemplateAssignmentsRef.current = resolvedExamTemplateAssignments;
             writeStateToLocalStorage(mergedState);
+            void loadEditedMarkCellsRef.current?.(keepExam);
+            if (liveSaChangedByAdmin) {
+              showToast(
+                nextLiveSaIds.length > 0
+                  ? `Admin opened ${nextLiveSaIds.join(', ')} for Page 3 remarks`
+                  : 'Admin closed Live SA exams for Page 3 remarks'
+              );
+            } else if (liveExamChangedByAdmin) {
+              showToast(`Admin set ${resolvedLiveExamId} as the Live Exam`);
+            }
           }
         }
 
@@ -2211,7 +3233,10 @@ export default function SchoolErpPage({
             resolvedExamConfigs,
             resolvedRoster,
             resolvedMarksStore,
-            resolvedBreakdownsStore
+            resolvedBreakdownsStore,
+            resolvedRemarksStore,
+            resolvedLiveExamId,
+            resolvedLiveCoScholasticExamIds
           );
         }
 
@@ -2246,17 +3271,91 @@ export default function SchoolErpPage({
       }
     };
 
+    let sseSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let sseSyncIsUrgent = false;
+    let focusSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingSyncOnVisible = false;
+    let lastFallbackPollAt = Date.now();
+
+    const scheduleSseSync = (baseDelayMs: number, jitterMs: number, urgent = false) => {
+      if (!isMounted) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        pendingSyncOnVisible = true;
+        return;
+      }
+      if (sseSyncTimer) {
+        if (!urgent || sseSyncIsUrgent) return;
+        clearTimeout(sseSyncTimer);
+        sseSyncTimer = null;
+      }
+      sseSyncIsUrgent = urgent;
+      const delayMs = baseDelayMs + Math.floor(Math.random() * jitterMs);
+      sseSyncTimer = setTimeout(() => {
+        sseSyncTimer = null;
+        sseSyncIsUrgent = false;
+        if (!isMounted) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          pendingSyncOnVisible = true;
+          return;
+        }
+        lastFallbackPollAt = Date.now();
+        void syncFromServer();
+      }, delayMs);
+    };
+
+    const scheduleFocusSync = () => {
+      if (!isMounted) return;
+      pendingSyncOnVisible = false;
+      if (sseSyncTimer) {
+        clearTimeout(sseSyncTimer);
+        sseSyncTimer = null;
+        sseSyncIsUrgent = false;
+      }
+      if (focusSyncTimer) return;
+      focusSyncTimer = setTimeout(() => {
+        focusSyncTimer = null;
+        if (!isMounted) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          return;
+        }
+        lastFallbackPollAt = Date.now();
+        void syncFromServer();
+      }, 150);
+    };
+
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void syncFromServer();
+        scheduleFocusSync();
       }
     };
 
-    // Real-time SSE stream so multi-user updates & server Sheet sync status appear immediately
+    const handleWindowFocus = () => {
+      scheduleFocusSync();
+    };
+
+    // Real-time SSE stream with server-side coalescing + client jitter so 50 concurrent users never storm /api/erp-state
     let eventSource: EventSource | null = null;
+    let sseConnected = false;
     if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
       try {
-        eventSource = new EventSource('/api/events');
+        const sseToken = getStoredAdminToken();
+        const eventsUrl = sseToken
+          ? `/api/events?token=${encodeURIComponent(sseToken)}`
+          : '/api/events';
+        let sseErrors = 0;
+        eventSource = new EventSource(eventsUrl);
+        eventSource.onopen = () => {
+          sseErrors = 0;
+          sseConnected = true;
+        };
+        eventSource.onerror = () => {
+          sseConnected = false;
+          sseErrors += 1;
+          if (sseErrors >= 2 && eventSource) {
+            eventSource.close();
+            eventSource = null;
+          }
+        };
         eventSource.onmessage = (msg) => {
           if (!isMounted || !msg.data) return;
           try {
@@ -2270,13 +3369,72 @@ export default function SchoolErpPage({
               } else if (ev.status === 'error') {
                 setSheetsSyncStatus('error');
               }
+            } else if (ev?.type === 'users_update') {
+              scheduleSseSync(150, 300, true);
             } else if (
-              (ev?.type === 'erp_update' &&
-                typeof ev.updatedAt === 'number' &&
-                ev.updatedAt > stateUpdatedAtRef.current) ||
-              ev?.type === 'users_update'
+              ev?.type === 'erp_update' &&
+              typeof ev.updatedAt === 'number' &&
+              ev.updatedAt > stateUpdatedAtRef.current
             ) {
-              void syncFromServer();
+              const hasLocalUnsavedEdits =
+                Boolean(serverSaveTimerRef.current) ||
+                Boolean(microDeltaTimerRef.current) ||
+                pendingMicroDeltasRef.current.length > 0 ||
+                pendingDeltasCountRef.current > 0 ||
+                failedSaveDeltasRef.current.length > 0 ||
+                hasFailedFullSaveRef.current ||
+                pendingBackendSavesRef.current.size > 0;
+              if (
+                !hasLocalUnsavedEdits &&
+                Array.isArray(ev.deltas) &&
+                ev.deltas.length > 0
+              ) {
+                const applied = applyIncomingSseDeltas({
+                  deltas: ev.deltas,
+                  selectedExam: selectedExamRef.current,
+                  students: studentsRef.current,
+                  examMarksStore: examMarksStoreRef.current,
+                  examBreakdownsStore: examBreakdownsStoreRef.current,
+                  examRemarksStore: examRemarksStoreRef.current,
+                });
+                if (applied.applied && !applied.requiresFullSync) {
+                  stateUpdatedAtRef.current = ev.updatedAt;
+                  if (ev.updatedAt > serverBaseUpdatedAtRef.current) {
+                    serverBaseUpdatedAtRef.current = ev.updatedAt;
+                  }
+                  studentsRef.current = applied.students;
+                  examMarksStoreRef.current = applied.examMarksStore;
+                  examBreakdownsStoreRef.current = applied.examBreakdownsStore;
+                  examRemarksStoreRef.current = applied.examRemarksStore;
+                  lastSyncedSnapshotRef.current = {
+                    ...lastSyncedSnapshotRef.current,
+                    students: applied.students,
+                    examMarksStore: applied.examMarksStore,
+                    examBreakdownsStore: applied.examBreakdownsStore,
+                    examRemarksStore: applied.examRemarksStore,
+                  };
+                  setStudents(applied.students);
+                  setExamMarksStore(applied.examMarksStore);
+                  setExamBreakdownsStore(applied.examBreakdownsStore);
+                  setExamRemarksStore(applied.examRemarksStore);
+                  setCachedErpSnapshot({
+                    state: {
+                      version: 1,
+                      initialized: true,
+                      ...lastSyncedSnapshotRef.current,
+                      updatedAt: ev.updatedAt,
+                    },
+                    etag: null,
+                    teacherProfile: teacherProfileRef.current,
+                    role: userRole,
+                    username,
+                  });
+                  void loadEditedMarkCellsRef.current?.(selectedExamRef.current);
+                  return;
+                }
+              }
+              scheduleSseSync(2200, 2800, false);
+              void loadEditedMarkCellsRef.current?.(selectedExamRef.current);
             }
           } catch {}
         };
@@ -2284,29 +3442,49 @@ export default function SchoolErpPage({
     }
 
     const intervalId = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      const now = Date.now();
+      const minGapMs = sseConnected ? 60000 : 15000;
+      if (pendingSyncOnVisible || now - lastFallbackPollAt >= minGapMs) {
+        pendingSyncOnVisible = false;
+        lastFallbackPollAt = now;
         void syncFromServer();
       }
-    }, 10000);
+    }, 15000);
 
     syncFromServerRef.current = syncFromServer;
-    window.addEventListener('focus', syncFromServer);
+    window.addEventListener('focus', handleWindowFocus);
     document.addEventListener('visibilitychange', handleVisibility);
-    void syncFromServer();
+    if (skipInitialMountSyncRef.current) {
+      skipInitialMountSyncRef.current = false;
+    } else {
+      void syncFromServer();
+    }
 
     return () => {
       isMounted = false;
       syncFromServerRef.current = null;
+      if (sseSyncTimer) {
+        clearTimeout(sseSyncTimer);
+        sseSyncTimer = null;
+      }
+      if (focusSyncTimer) {
+        clearTimeout(focusSyncTimer);
+        focusSyncTimer = null;
+      }
       if (eventSource) {
         eventSource.close();
       }
       clearInterval(intervalId);
-      window.removeEventListener('focus', syncFromServer);
+      window.removeEventListener('focus', handleWindowFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [
     isStorageReady,
     userRole,
+    username,
     defaultErpState.classes,
     defaultErpState.examConfigs,
     writeStateToLocalStorage,
@@ -2317,12 +3495,19 @@ export default function SchoolErpPage({
   // 2. Persist state changes to BOTH localStorage and /api/erp-state ONLY when actual user changes differ from last synced state
   useEffect(() => {
     const snap = lastSyncedSnapshotRef.current;
-    const dataChanged =
-      classes !== snap.classes ||
-      examConfigs !== snap.examConfigs ||
-      students !== snap.students ||
-      examMarksStore !== snap.examMarksStore ||
-      examBreakdownsStore !== snap.examBreakdownsStore;
+    const nextComparable = {
+      liveExamId,
+      liveCoScholasticExamIds,
+      classes,
+      examConfigs,
+      students,
+      examMarksStore,
+      examBreakdownsStore,
+      examRemarksStore,
+      reportCardTemplates,
+      examTemplateAssignments,
+    };
+    const dataChanged = haveErpSnapshotDataChanged(snap, nextComparable);
     const filterChanged =
       selectedClass !== snap.selectedClass || selectedExam !== snap.selectedExam;
 
@@ -2346,7 +3531,6 @@ export default function SchoolErpPage({
           localStorage.setItem(SVA_STORAGE_KEYS.SELECTED_EXAM, selectedExam);
         } catch {}
       }
-      void syncFromServerRef.current?.();
       return;
     }
 
@@ -2354,16 +3538,22 @@ export default function SchoolErpPage({
       needsFullSheetSyncRef.current = true;
     }
 
+    const dirtyExams = collectChangedExamIdsForSnapshot(snap, nextComparable, selectedExam);
     const updatedAt = Date.now();
     stateUpdatedAtRef.current = updatedAt;
     lastSyncedSnapshotRef.current = {
       selectedClass,
       selectedExam,
+      liveExamId,
+      liveCoScholasticExamIds,
       classes,
       examConfigs,
       students,
       examMarksStore,
       examBreakdownsStore,
+      examRemarksStore,
+      reportCardTemplates,
+      examTemplateAssignments,
     };
     const nextState: PersistedErpState = {
       version: 1,
@@ -2371,11 +3561,16 @@ export default function SchoolErpPage({
       updatedAt,
       selectedClass,
       selectedExam,
+      liveExamId,
+      ...(liveCoScholasticExamIds !== undefined ? { liveCoScholasticExamIds } : {}),
       classes,
       examConfigs,
       students,
       examMarksStore,
       examBreakdownsStore,
+      examRemarksStore,
+      reportCardTemplates,
+      examTemplateAssignments,
     };
 
     writeStateToLocalStorage(nextState);
@@ -2383,45 +3578,93 @@ export default function SchoolErpPage({
       skipNextFullBackendPostRef.current = false;
     } else {
       // Persist immediately (0ms) so structural, bulk, or undo/redo edits never drop on tab close
-      persistToBackend(nextState, true);
+      persistToBackend(nextState, true, { dirtyExams });
     }
   }, [
     isStorageReady,
     userRole,
     selectedClass,
     selectedExam,
+    liveExamId,
+    liveCoScholasticExamIds,
     classes,
     examConfigs,
     students,
     examMarksStore,
     examBreakdownsStore,
+    examRemarksStore,
+    reportCardTemplates,
+    examTemplateAssignments,
     writeStateToLocalStorage,
     persistToBackend,
   ]);
 
-  // Flush any pending backend write before tab close or reload
+  // Flush any pending backend write or micro-batched mark deltas before tab close or reload
   useEffect(() => {
     if (!isStorageReady) return;
-    const flushPendingSave = () => {
+    const flushPendingSave = (event?: Event) => {
+      if (event?.type === 'pagehide') {
+        reportSessionCloseBeacon();
+      }
+      if (pendingMicroDeltasRef.current.length > 0 && typeof navigator !== 'undefined' && !navigator.onLine) {
+        void enqueueOfflineDeltas(offlineAccountKey, pendingMicroDeltasRef.current);
+      }
+      flushBufferedMarkDeltas();
+      if (failedSaveDeltasRef.current.length > 0) {
+        void saveOfflineQueuedDeltas(offlineAccountKey, failedSaveDeltasRef.current);
+        void registerOfflineBackgroundSync();
+      }
+      const hasUnsavedWork =
+        pendingDeltasCountRef.current > 0 ||
+        pendingBackendSavesRef.current.size > 0 ||
+        pendingMicroDeltasRef.current.length > 0 ||
+        failedSaveDeltasRef.current.length > 0 ||
+        hasFailedFullSaveRef.current ||
+        serverSaveTimerRef.current !== null;
+
+      if (hasUnsavedWork && event?.type === 'beforeunload') {
+        event.preventDefault();
+        (event as BeforeUnloadEvent).returnValue = '';
+      }
+
       if (!serverSaveTimerRef.current) return;
       clearTimeout(serverSaveTimerRef.current);
       serverSaveTimerRef.current = null;
+      if (userRole === 'teacher' && isCoScholasticSpecialist(teacherProfileRef.current)) {
+        return;
+      }
       const snapshot: PersistedErpState = {
         version: 1,
         initialized: true,
         updatedAt: stateUpdatedAtRef.current || Date.now(),
+        academicSession: academicSessionRef.current,
         selectedClass: selectedClassRef.current,
         selectedExam: selectedExamRef.current,
+        liveExamId: liveExamIdRef.current,
+        ...(liveCoScholasticExamIdsRef.current !== undefined
+          ? { liveCoScholasticExamIds: liveCoScholasticExamIdsRef.current }
+          : {}),
         classes: classesRef.current,
         examConfigs: examConfigsRef.current,
         students: studentsRef.current,
         examMarksStore: examMarksStoreRef.current,
         examBreakdownsStore: examBreakdownsStoreRef.current,
+        examRemarksStore: examRemarksStoreRef.current,
+        ...(templatesLoadedFromServerRef.current
+          ? { reportCardTemplates: reportCardTemplatesRef.current }
+          : {}),
+        examTemplateAssignments: examTemplateAssignmentsRef.current,
       };
+      const dirtyExams = Array.from(pendingDirtyExamsRef.current);
+      const forceOverwrite = pendingForceOverwriteRef.current;
+      pendingDirtyExamsRef.current = new Set();
+      pendingForceOverwriteRef.current = false;
+      const baseUpdatedAt = serverBaseUpdatedAtRef.current;
       const payload = JSON.stringify({
         state: snapshot,
-        gasUrl: getStoredGasUrl(),
-        dirtyExams: [selectedExamRef.current],
+        dirtyExams,
+        ...(baseUpdatedAt > 0 ? { baseUpdatedAt } : {}),
+        ...(forceOverwrite ? { forceOverwrite: true } : {}),
       });
       fetch('/api/erp-state', {
         method: 'POST',
@@ -2439,15 +3682,321 @@ export default function SchoolErpPage({
       window.removeEventListener('pagehide', flushPendingSave);
       window.removeEventListener('beforeunload', flushPendingSave);
     };
-  }, [isStorageReady]);
+  }, [isStorageReady, flushBufferedMarkDeltas, offlineAccountKey, userRole]);
 
-  const syncStoresForExam = useCallback((examId: string, roster: StudentReportRow[]) => {
+  const retryPendingSaves = useCallback(
+    async (silentIfNone = false) => {
+      if (isRetryingSavesRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOffline(true);
+        return;
+      }
+      const deltasToRetry = failedSaveDeltasRef.current.slice();
+      const shouldRetryFullState = hasFailedFullSaveRef.current;
+      if (deltasToRetry.length === 0 && !shouldRetryFullState) {
+        if (!silentIfNone) {
+          setIsOffline(false);
+        }
+        return;
+      }
+
+      isRetryingSavesRef.current = true;
+      setIsRetryingSaves(true);
+      failedSaveDeltasRef.current = [];
+      hasFailedFullSaveRef.current = false;
+      syncUnsavedCount();
+
+      try {
+        if (deltasToRetry.length > 0) {
+          dispatchMarkDeltasNow(deltasToRetry);
+          await deltaQueueRef.current;
+        }
+        if (shouldRetryFullState) {
+          const snapshot: PersistedErpState = {
+            version: 1,
+            initialized: true,
+            updatedAt: stateUpdatedAtRef.current || Date.now(),
+            academicSession: academicSessionRef.current,
+            selectedClass: selectedClassRef.current,
+            selectedExam: selectedExamRef.current,
+            liveExamId: liveExamIdRef.current,
+            classes: classesRef.current,
+            examConfigs: examConfigsRef.current,
+            students: studentsRef.current,
+            examMarksStore: examMarksStoreRef.current,
+            examBreakdownsStore: examBreakdownsStoreRef.current,
+            examRemarksStore: examRemarksStoreRef.current,
+            reportCardTemplates: reportCardTemplatesRef.current,
+            examTemplateAssignments: examTemplateAssignmentsRef.current,
+          };
+          await persistToBackend(snapshot, true);
+        }
+
+        await saveOfflineQueuedDeltas(offlineAccountKey, failedSaveDeltasRef.current);
+
+        if (failedSaveDeltasRef.current.length === 0 && !hasFailedFullSaveRef.current) {
+          setIsOffline(false);
+          showToast('All offline edits synced safely to server.');
+        }
+      } finally {
+        isRetryingSavesRef.current = false;
+        setIsRetryingSaves(false);
+        syncUnsavedCount();
+      }
+    },
+    [dispatchMarkDeltasNow, persistToBackend, showToast, syncUnsavedCount, offlineAccountKey]
+  );
+
+  const handleDiscardQueuedDeltas = useCallback(() => {
+    failedSaveDeltasRef.current = [];
+    hasFailedFullSaveRef.current = false;
+    syncUnsavedCount();
+    void clearOfflineQueuedDeltas(offlineAccountKey);
+    void syncFromServerRef.current?.();
+    showToast('Cleared offline queue and refreshed server records.');
+  }, [offlineAccountKey, showToast, syncUnsavedCount]);
+
+  // Restore any offline edits stored in IndexedDB from an earlier session / closed tab,
+  // overlay them immediately onto the live grid, and auto-sync if online.
+  useEffect(() => {
+    if (!isStorageReady || hasRehydratedOfflineQueueRef.current || typeof window === 'undefined') {
+      return;
+    }
+    hasRehydratedOfflineQueueRef.current = true;
+    let cancelled = false;
+
+    void (async () => {
+      const savedDeltas = await loadOfflineQueuedDeltas(offlineAccountKey);
+      if (cancelled || savedDeltas.length === 0) return;
+
+      // Overlay saved offline cell edits onto current React state so the teacher never loses sight of them
+      const overlaid = applyIncomingSseDeltas({
+        deltas: savedDeltas,
+        selectedExam: selectedExamRef.current,
+        students: studentsRef.current,
+        examMarksStore: examMarksStoreRef.current,
+        examBreakdownsStore: examBreakdownsStoreRef.current,
+        examRemarksStore: examRemarksStoreRef.current,
+      });
+
+      if (overlaid.applied) {
+        skipNextFullBackendPostRef.current = true;
+        studentsRef.current = overlaid.students;
+        examMarksStoreRef.current = overlaid.examMarksStore;
+        examBreakdownsStoreRef.current = overlaid.examBreakdownsStore;
+        examRemarksStoreRef.current = overlaid.examRemarksStore;
+        setStudents(overlaid.students);
+        setExamMarksStore(overlaid.examMarksStore);
+        setExamBreakdownsStore(overlaid.examBreakdownsStore);
+        setExamRemarksStore(overlaid.examRemarksStore);
+      }
+
+      failedSaveDeltasRef.current = mergePendingMarkDeltas(
+        failedSaveDeltasRef.current,
+        savedDeltas
+      );
+      syncUnsavedCount();
+
+      if (navigator.onLine) {
+        void retryPendingSaves(true);
+      } else {
+        setIsOffline(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isStorageReady, offlineAccountKey, retryPendingSaves, syncUnsavedCount]);
+
+  // Listen for Service Worker Background Sync completion messages
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data && event.data.type === 'SVA_OFFLINE_QUEUE_SYNCED') {
+        void (async () => {
+          const remaining = await loadOfflineQueuedDeltas(offlineAccountKey);
+          failedSaveDeltasRef.current = remaining;
+          syncUnsavedCount();
+          if (remaining.length === 0) {
+            setIsOffline(false);
+            showToast(
+              `Synced ${event.data.syncedCount || 'queued'} offline edits in the background.`
+            );
+            void syncFromServerRef.current?.();
+          }
+        })();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [offlineAccountKey, showToast, syncUnsavedCount]);
+
+  // Wi-Fi / Internet drop detector + automatic retry when connection returns
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    setIsOffline(!navigator.onLine);
+
+    const handleOffline = () => {
+      setIsOffline(true);
+    };
+    const handleOnline = () => {
+      setIsOffline(false);
+      void retryPendingSaves(true);
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [retryPendingSaves]);
+
+  // Gentle auto-retry every 12s ONLY while there are queued failed saves and the browser is online
+  useEffect(() => {
+    if (unsavedChangesCount === 0 || isOffline) return;
+    const retryTimer = setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        void retryPendingSaves(true);
+      }
+    }, 12000);
+    return () => clearInterval(retryTimer);
+  }, [unsavedChangesCount, isOffline, retryPendingSaves]);
+
+  // Gentle once-a-day safety backup reminder for Admins (appears after 10s dwell, never on first paint)
+  useEffect(() => {
+    if (userRole !== 'admin' || !isStorageReady || typeof window === 'undefined') {
+      setShowBackupReminder(false);
+      return;
+    }
+    let storedLastBackup: string | null = null;
+    let storedSnoozed: string | null = null;
+    try {
+      storedLastBackup = window.localStorage.getItem(LAST_BACKUP_DATE_STORAGE_KEY);
+      storedSnoozed = window.localStorage.getItem(BACKUP_SNOOZE_DATE_STORAGE_KEY);
+    } catch {}
+    setLastBackupDate(storedLastBackup);
+
+    if (
+      !shouldShowDailyBackupReminder({
+        lastBackupDate: storedLastBackup,
+        snoozedDate: storedSnoozed,
+      })
+    ) {
+      setShowBackupReminder(false);
+      return;
+    }
+
+    const dwellTimer = setTimeout(() => {
+      setShowBackupReminder(true);
+    }, 10000);
+    return () => clearTimeout(dwellTimer);
+  }, [userRole, isStorageReady]);
+
+  // Load shared teacher/admin remark presets once the workspace is ready
+  useEffect(() => {
+    if (!isStorageReady) return;
+    let cancelled = false;
+    fetch('/api/remark-presets', {
+      cache: 'no-store',
+      headers: { ...getAdminAuthHeaders() },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.presets)) {
+          setCustomRemarkPresets(data.presets);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isStorageReady, userRole]);
+
+  const handleSaveRemarkPreset = useCallback(
+    async (params: {
+      text: string;
+      scope: RemarkPresetScope;
+      subject: string | null;
+    }): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/remark-presets', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAdminAuthHeaders(),
+          },
+          body: JSON.stringify(params),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          showToast(data?.error || 'Could not save remark preset.');
+          return false;
+        }
+        if (Array.isArray(data?.presets)) {
+          setCustomRemarkPresets(data.presets);
+        }
+        showToast(
+          data?.duplicate
+            ? 'This remark preset is already saved.'
+            : 'Remark preset saved for quick selection.'
+        );
+        return true;
+      } catch {
+        showToast('Could not save preset — please check your internet connection.');
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteRemarkPreset = useCallback(
+    async (presetId: string): Promise<boolean> => {
+      try {
+        const res = await fetch(
+          `/api/remark-presets?id=${encodeURIComponent(presetId)}`,
+          {
+            method: 'DELETE',
+            headers: { ...getAdminAuthHeaders() },
+          }
+        );
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          showToast(data?.error || 'Could not delete remark preset.');
+          return false;
+        }
+        if (Array.isArray(data?.presets)) {
+          setCustomRemarkPresets(data.presets);
+        }
+        showToast('Remark preset removed.');
+        return true;
+      } catch {
+        showToast('Could not delete preset right now.');
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const syncStoresForExam = useCallback((examId: string, roster: StudentReportRow[], syncRemarks?: boolean) => {
+    const shouldSyncRemarks =
+      syncRemarks !== undefined ? syncRemarks : examId === selectedExamRef.current;
     const marksMap: Record<string, Record<string, number | 'AB' | null>> = {};
     const bdMap: Record<string, Record<string, SubjectBreakdown>> = {};
+    const remMap: Record<string, { customRemarks?: string; subjectRemarks?: Record<string, string> }> = {};
     roster.forEach((s) => {
       marksMap[s.id] = { ...s.marks };
       if (s.breakdowns) {
         bdMap[s.id] = { ...s.breakdowns };
+      }
+      if (shouldSyncRemarks) {
+        remMap[s.id] = {
+          customRemarks: s.customRemarks || '',
+          subjectRemarks: s.subjectRemarks ? { ...s.subjectRemarks } : {},
+        };
       }
     });
     setExamMarksStore((prev) => {
@@ -2460,7 +4009,57 @@ export default function SchoolErpPage({
       examBreakdownsStoreRef.current = next;
       return next;
     });
-  }, [setExamMarksStore, setExamBreakdownsStore]);
+    if (shouldSyncRemarks) {
+      setExamRemarksStore((prev) => {
+        const next = { ...prev, [examId]: remMap };
+        examRemarksStoreRef.current = next;
+        return next;
+      });
+    }
+  }, [setExamMarksStore, setExamBreakdownsStore, setExamRemarksStore]);
+
+  // O(1) single-student exam store sync for fast keystroke latency
+  const syncSingleStudentToExamStore = useCallback(
+    (examId: string, updatedStudent: StudentReportRow, syncRemarks = false) => {
+      setExamMarksStore((prev) => {
+        const nextExamMap = {
+          ...(prev[examId] || {}),
+          [updatedStudent.id]: { ...updatedStudent.marks },
+        };
+        const next = { ...prev, [examId]: nextExamMap };
+        examMarksStoreRef.current = next;
+        return next;
+      });
+      setExamBreakdownsStore((prev) => {
+        const nextExamBdMap = { ...(prev[examId] || {}) };
+        if (updatedStudent.breakdowns) {
+          nextExamBdMap[updatedStudent.id] = { ...updatedStudent.breakdowns };
+        } else {
+          delete nextExamBdMap[updatedStudent.id];
+        }
+        const next = { ...prev, [examId]: nextExamBdMap };
+        examBreakdownsStoreRef.current = next;
+        return next;
+      });
+      if (syncRemarks) {
+        setExamRemarksStore((prev) => {
+          const nextExamRemMap = {
+            ...(prev[examId] || {}),
+            [updatedStudent.id]: {
+              customRemarks: updatedStudent.customRemarks || '',
+              subjectRemarks: updatedStudent.subjectRemarks
+                ? { ...updatedStudent.subjectRemarks }
+                : {},
+            },
+          };
+          const next = { ...prev, [examId]: nextExamRemMap };
+          examRemarksStoreRef.current = next;
+          return next;
+        });
+      }
+    },
+    [setExamMarksStore, setExamBreakdownsStore, setExamRemarksStore]
+  );
 
   // Server-owned Google Sheets push is already triggered automatically on every /api/marks and /api/erp-state save.
   // Keep triggerAutoSync as a lightweight UI indicator update without holding fragile browser-only timers.
@@ -2479,7 +4078,153 @@ export default function SchoolErpPage({
     [setSheetsSyncStatus]
   );
 
+  const commitRemarkEdit = useCallback(
+    (studentId: string, val: string, subjectName?: string, targetExamId?: string) => {
+      const targetExam = targetExamId || selectedExamRef.current;
+      const currentRoster = studentsRef.current;
+
+      if (targetExam !== selectedExamRef.current) {
+        setExamRemarksStore((prev) => {
+          const prevExamRem = prev[targetExam] || {};
+          const prevStuRem = prevExamRem[studentId] || { customRemarks: '', subjectRemarks: {} };
+          const nextStuRem = subjectName
+            ? {
+                ...prevStuRem,
+                subjectRemarks: {
+                  ...(prevStuRem.subjectRemarks || {}),
+                  [subjectName]: val,
+                },
+              }
+            : {
+                ...prevStuRem,
+                customRemarks: val,
+              };
+          const next = {
+            ...prev,
+            [targetExam]: {
+              ...prevExamRem,
+              [studentId]: nextStuRem,
+            },
+          };
+          examRemarksStoreRef.current = next;
+          return next;
+        });
+        sendInstantMarkDeltas([
+          {
+            kind: 'student_remark',
+            studentId,
+            examId: targetExam,
+            ...(subjectName ? { subject: subjectName } : {}),
+            remark: val,
+          },
+        ]);
+        triggerAutoSync(currentRoster, targetExam);
+        return;
+      }
+
+      let updatedStudentRow: StudentReportRow | null = null;
+      const updated = currentRoster.map((s) => {
+        if (s.id !== studentId) return s;
+        updatedStudentRow = subjectName
+          ? updateStudentSubjectRemark(s, subjectName, val)
+          : updateStudentClassRemark(s, val);
+        return updatedStudentRow;
+      });
+      if (!updatedStudentRow) return;
+      pushUndoSnapshot(currentRoster);
+      studentsRef.current = updated;
+      setStudents(updated);
+      syncSingleStudentToExamStore(targetExam, updatedStudentRow, true);
+      sendInstantMarkDeltas(
+        [
+          {
+            kind: 'student_remark',
+            studentId,
+            examId: targetExam,
+            ...(subjectName ? { subject: subjectName } : {}),
+            remark: val,
+          },
+        ],
+        updated
+      );
+      triggerAutoSync(updated);
+    },
+    [pushUndoSnapshot, syncSingleStudentToExamStore, sendInstantMarkDeltas, triggerAutoSync, setExamRemarksStore]
+  );
+
+  const commitCoScholasticEdit = useCallback(
+    (
+      studentId: string,
+      indicatorKey: SaCoScholasticIndicatorKey,
+      val: string,
+      targetExamId?: string
+    ) => {
+      const currentExamId = targetExamId || selectedExamRef.current;
+      const currentProfile = teacherProfileRef.current;
+      if (
+        !canUserEditCoScholasticExam({
+          examId: currentExamId,
+          liveExamId: liveExamIdRef.current,
+          liveCoScholasticExamIds: liveCoScholasticExamIdsRef.current,
+          examConfigs: examConfigsRef.current,
+          role: userRole,
+          profile: currentProfile,
+        })
+      ) {
+        showToast('View Only: Page 3 remarks can only be edited in Live SA exams.');
+        return;
+      }
+      const currentRoster = studentsRef.current;
+      const targetStudent = currentRoster.find((s) => s.id === studentId);
+      if (!targetStudent) return;
+      if (
+        !canUserEditCoScholasticKey(
+          targetStudent.section,
+          indicatorKey,
+          userRole,
+          currentProfile
+        )
+      ) {
+        showToast('You are not authorized to edit this Page 3 item.');
+        return;
+      }
+
+      const updated = currentRoster.map((s) => {
+        if (s.id !== studentId) return s;
+        return {
+          ...s,
+          coScholastic: {
+            ...(s.coScholastic || {}),
+            [indicatorKey]: val,
+          },
+        };
+      });
+      if (!isSpecialistTeacher) {
+        pushUndoSnapshot(currentRoster);
+      }
+      studentsRef.current = updated;
+      setStudents(updated);
+      sendInstantMarkDeltas(
+        [
+          {
+            kind: 'student_patch',
+            studentId,
+            examId: currentExamId,
+            patch: { coScholastic: { [indicatorKey]: val } },
+          },
+        ],
+        updated
+      );
+      triggerAutoSync(updated, currentExamId);
+    },
+    [isSpecialistTeacher, userRole, showToast, pushUndoSnapshot, sendInstantMarkDeltas, triggerAutoSync]
+  );
+
   const handleUndo = useCallback(() => {
+    if (!isCurrentExamEditable) {
+      showToast(`Locked exam (${selectedExam}): Teachers can only edit the Live Exam (${liveExamId}).`);
+      return;
+    }
     if (undoStack.length === 0) {
       showToast('Nothing to undo');
       return;
@@ -2490,19 +4235,28 @@ export default function SchoolErpPage({
       ...prev,
       {
         students: cloneRosterSnapshot(students),
-        examMarksStore: cloneMarksStoreSnapshot(examMarksStore),
-        examBreakdownsStore: cloneBreakdownsStoreSnapshot(examBreakdownsStore),
+        examMarksStore: cloneMarksStoreSnapshot(examMarksStore, selectedExam),
+        examBreakdownsStore: cloneBreakdownsStoreSnapshot(examBreakdownsStore, selectedExam),
+        examRemarksStore: cloneRemarksStoreSnapshot(examRemarksStore, selectedExam),
       },
     ]);
     setExamMarksStore(previous.examMarksStore);
     setExamBreakdownsStore(previous.examBreakdownsStore);
+    setExamRemarksStore(previous.examRemarksStore);
+    examMarksStoreRef.current = previous.examMarksStore;
+    examBreakdownsStoreRef.current = previous.examBreakdownsStore;
+    examRemarksStoreRef.current = previous.examRemarksStore;
     setStudents(previous.students);
     syncStoresForExam(selectedExam, previous.students);
     triggerAutoSync(previous.students);
     showToast('Undo change (Ctrl+Z)');
-  }, [undoStack, students, examMarksStore, examBreakdownsStore, selectedExam, showToast, syncStoresForExam, triggerAutoSync, setUndoStack, setRedoStack]);
+  }, [isCurrentExamEditable, liveExamId, undoStack, students, examMarksStore, examBreakdownsStore, examRemarksStore, selectedExam, showToast, syncStoresForExam, triggerAutoSync, setUndoStack, setRedoStack]);
 
   const handleRedo = useCallback(() => {
+    if (!isCurrentExamEditable) {
+      showToast(`Locked exam (${selectedExam}): Teachers can only edit the Live Exam (${liveExamId}).`);
+      return;
+    }
     if (redoStack.length === 0) {
       showToast('Nothing to redo');
       return;
@@ -2513,31 +4267,48 @@ export default function SchoolErpPage({
       ...prev,
       {
         students: cloneRosterSnapshot(students),
-        examMarksStore: cloneMarksStoreSnapshot(examMarksStore),
-        examBreakdownsStore: cloneBreakdownsStoreSnapshot(examBreakdownsStore),
+        examMarksStore: cloneMarksStoreSnapshot(examMarksStore, selectedExam),
+        examBreakdownsStore: cloneBreakdownsStoreSnapshot(examBreakdownsStore, selectedExam),
+        examRemarksStore: cloneRemarksStoreSnapshot(examRemarksStore, selectedExam),
       },
     ]);
     setExamMarksStore(next.examMarksStore);
     setExamBreakdownsStore(next.examBreakdownsStore);
+    setExamRemarksStore(next.examRemarksStore);
+    examMarksStoreRef.current = next.examMarksStore;
+    examBreakdownsStoreRef.current = next.examBreakdownsStore;
+    examRemarksStoreRef.current = next.examRemarksStore;
     setStudents(next.students);
     syncStoresForExam(selectedExam, next.students);
     triggerAutoSync(next.students);
     showToast('Redo change (Ctrl+Y)');
-  }, [redoStack, students, examMarksStore, examBreakdownsStore, selectedExam, showToast, syncStoresForExam, triggerAutoSync, setUndoStack, setRedoStack]);
+  }, [isCurrentExamEditable, liveExamId, redoStack, students, examMarksStore, examBreakdownsStore, examRemarksStore, selectedExam, showToast, syncStoresForExam, triggerAutoSync, setUndoStack, setRedoStack]);
 
   const handleExamChange = (newExam: string, overrideTargetConfig?: ExamConfig) => {
     if (!isStorageReadyRef.current && !overrideTargetConfig) {
       userPickedExamBeforeReadyRef.current = newExam;
     }
 
-    const { nextRoster, nextMarksStore, nextBreakdownsStore } = switchExamState({
-      students,
-      currentExam: selectedExam,
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest(
+        'input[data-excel-cell], [data-testid*="table"], table, .excel-grid-container'
+      )
+    ) {
+      document.activeElement.blur();
+    }
+    flushBufferedMarkDeltas();
+
+    const { nextRoster, nextMarksStore, nextBreakdownsStore, nextRemarksStore } = switchExamState({
+      students: studentsRef.current,
+      currentExam: selectedExamRef.current,
       targetExam: newExam,
-      examConfigs,
+      examConfigs: examConfigsRef.current,
       initialConfigs: INITIAL_EXAM_CONFIGS,
-      examMarksStore,
-      examBreakdownsStore,
+      examMarksStore: examMarksStoreRef.current,
+      examBreakdownsStore: examBreakdownsStoreRef.current,
+      examRemarksStore: examRemarksStoreRef.current,
       overrideTargetConfig,
     });
 
@@ -2566,6 +4337,7 @@ export default function SchoolErpPage({
         students: nextRoster,
         examMarksStore: nextMarksStore,
         examBreakdownsStore: nextBreakdownsStore,
+        examRemarksStore: nextRemarksStore,
       };
       if (typeof window !== 'undefined') {
         try {
@@ -2577,18 +4349,28 @@ export default function SchoolErpPage({
 
     examMarksStoreRef.current = nextMarksStore;
     examBreakdownsStoreRef.current = nextBreakdownsStore;
+    examRemarksStoreRef.current = nextRemarksStore;
     studentsRef.current = nextRoster;
-    setExamMarksStore(nextMarksStore);
-    setExamBreakdownsStore(nextBreakdownsStore);
-    setStudents(nextRoster);
-    setUndoStack([]);
-    setRedoStack([]);
-
     selectedExamRef.current = newExam;
-    setSelectedExam(newExam);
-    setExportExam(newExam);
+    startTransition(() => {
+      setExamMarksStore(nextMarksStore);
+      setExamBreakdownsStore(nextBreakdownsStore);
+      setExamRemarksStore(nextRemarksStore);
+      setStudents(nextRoster);
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedExam(newExam);
+      setExportExam(newExam);
+    });
 
-    if (isPtExam(newExam) && !hasCsInPtExam(effectiveClassAfterExamChange)) {
+    if (
+      !isSpecialistTeacher &&
+      isPtExam(newExam) &&
+      !hasCsInPtExam(
+        effectiveClassAfterExamChange,
+        getGradeForSection(classes, effectiveClassAfterExamChange)
+      )
+    ) {
       if (selectedSubject.toLowerCase() === 'computer science' || selectedSubject.toLowerCase() === 'cs') {
         setSelectedSubject('all');
       }
@@ -2601,21 +4383,32 @@ export default function SchoolErpPage({
     }
     setSelectedRange(null);
     setIsSelecting(false);
-    if (!overrideTargetConfig) {
-      void syncFromServerRef.current?.();
-    }
     showToast(`Switched ledger to ${newExam}`);
   };
 
   const handleSaveInternalBreakdown = useCallback((studentId: string, subjectName: string, updatedBd: SubjectBreakdown) => {
-    const targetStudent = students.find((s) => s.id === studentId);
+    const currentExam = selectedExamRef.current;
+    const canEditNow = isSpecialistTeacher
+      ? false
+      : canUserEditExam(currentExam, liveExamIdRef.current, userRole);
+    if (!canEditNow) {
+      showToast(`Locked exam (${currentExam}): Teachers can only edit the Live Exam (${liveExamIdRef.current}).`);
+      return;
+    }
+    const currentRoster = studentsRef.current;
+    const targetStudent = currentRoster.find((s) => s.id === studentId);
     if (!targetStudent) return;
-    if (!canUserEditSubjectInClass(targetStudent.section, subjectName, userRole, teacherProfile)) {
+    if (!canUserEditSubjectInClass(targetStudent.section, subjectName, userRole, teacherProfileRef.current)) {
       showToast('View-only access: You can only modify marks for your assigned subject.');
       return;
     }
-    pushUndoSnapshot(students);
-    const studentExamCfg = getEffectiveExamConfigForClass(baseExamConfig, targetStudent.section);
+    pushUndoSnapshot(currentRoster);
+    const activeCfg = examConfigsRef.current[currentExam] || baseExamConfig;
+    const studentExamCfg = getEffectiveExamConfigForClass(
+      activeCfg,
+      targetStudent.section,
+      classesRef.current
+    );
     const subConfig = studentExamCfg.subjects.find(
       (s) => s.name.toLowerCase() === subjectName.toLowerCase()
     );
@@ -2626,7 +4419,7 @@ export default function SchoolErpPage({
       subConfig?.components
     );
 
-    const updatedStudents = students.map((s) => {
+    const updatedStudents = currentRoster.map((s) => {
       if (s.id !== studentId) return s;
       const nextBreakdowns = { ...(s.breakdowns || {}) };
       const hasAnyBd = Object.values(updatedBd).some(
@@ -2647,14 +4440,15 @@ export default function SchoolErpPage({
       };
     });
 
+    studentsRef.current = updatedStudents;
     setStudents(updatedStudents);
-    syncStoresForExam(selectedExam, updatedStudents);
+    syncStoresForExam(currentExam, updatedStudents);
     sendInstantMarkDeltas(
       [
         {
           kind: 'internal_breakdown',
           studentId,
-          examId: selectedExam,
+          examId: currentExam,
           subject: subjectName,
           breakdown: updatedBd,
           total: newTotal,
@@ -2665,14 +4459,11 @@ export default function SchoolErpPage({
     triggerAutoSync(updatedStudents);
     showToast(`Updated ${subjectName} internal marks for ${targetStudent.name} (Total: ${newTotal ?? 0}/${subConfig?.maxMarks ?? 100})`);
     setInternalModalData(null);
-  }, [students, baseExamConfig, selectedExam, userRole, teacherProfile, pushUndoSnapshot, syncStoresForExam, sendInstantMarkDeltas, triggerAutoSync, showToast, setInternalModalData]);
+  }, [isSpecialistTeacher, baseExamConfig, userRole, pushUndoSnapshot, syncStoresForExam, sendInstantMarkDeltas, triggerAutoSync, showToast, setInternalModalData]);
 
   // Clean up timers on unmount
   useEffect(() => {
     return () => {
-      if (autoSyncTimerRef.current) {
-        clearTimeout(autoSyncTimerRef.current);
-      }
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
@@ -2687,8 +4478,8 @@ export default function SchoolErpPage({
     e.stopPropagation();
     setSelectedStudentId(student.id);
 
-    const menuWidth = 250;
-    const menuHeight = 280;
+    const menuWidth = 264;
+    const menuHeight = 360;
     let posX = e.clientX;
     let posY = e.clientY;
 
@@ -2718,29 +4509,119 @@ export default function SchoolErpPage({
     return counts;
   }, [students, dynamicClassSections]);
 
-  // Memoized results and O(1) lookup Map so cell focus/selection never recomputes all 280 students
-  const computedResults = useMemo(
-    () =>
-      computeClassResults(
-        students,
-        baseExamConfig.subjects,
-        baseExamConfig.totalFormula,
-        baseExamConfig.customFormula,
-        baseExamConfig.resultCriteria,
-        baseExamConfig.classOverrides,
-        baseExamConfig.code || selectedExam
-      ),
-    [
-      students,
-      baseExamConfig.subjects,
-      baseExamConfig.totalFormula,
-      baseExamConfig.customFormula,
-      baseExamConfig.resultCriteria,
-      baseExamConfig.classOverrides,
-      baseExamConfig.code,
-      selectedExam,
-    ]
-  );
+  // Per-section incremental results cache: ranks are computed per class, so editing one student's
+  // mark only recomputes that student's single class (~35 rows) instead of all 280+ school rows.
+  const sectionResultsCacheRef = useRef<{
+    configDeps: {
+      subjects: SubjectConfig[];
+      totalFormula: ExamConfig['totalFormula'];
+      customFormula: ExamConfig['customFormula'];
+      resultCriteria: ExamConfig['resultCriteria'];
+      classOverrides: ExamConfig['classOverrides'];
+      examCode: string;
+    } | null;
+    bySection: Map<
+      string,
+      { rows: StudentReportRow[]; resultsById: Map<string, ComputedStudentResult> }
+    >;
+  }>({ configDeps: null, bySection: new Map() });
+
+  const computedResults = useMemo(() => {
+    const examCode = baseExamConfig.code || selectedExam;
+    const prevDeps = sectionResultsCacheRef.current.configDeps;
+    const configUnchanged =
+      prevDeps !== null &&
+      prevDeps.subjects === baseExamConfig.subjects &&
+      prevDeps.totalFormula === baseExamConfig.totalFormula &&
+      prevDeps.customFormula === baseExamConfig.customFormula &&
+      prevDeps.resultCriteria === baseExamConfig.resultCriteria &&
+      prevDeps.classOverrides === baseExamConfig.classOverrides &&
+      prevDeps.examCode === examCode;
+
+    const prevMap = configUnchanged ? sectionResultsCacheRef.current.bySection : new Map();
+    const grouped = new Map<string, StudentReportRow[]>();
+    for (let i = 0; i < students.length; i++) {
+      const s = students[i];
+      const key = s.section || s.class || 'Default';
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(key, bucket);
+      }
+      bucket.push(s);
+    }
+
+    const nextBySection = new Map<
+      string,
+      { rows: StudentReportRow[]; resultsById: Map<string, ComputedStudentResult> }
+    >();
+    const mergedById = new Map<string, ComputedStudentResult>();
+
+    grouped.forEach((secRows, secKey) => {
+      const cached = prevMap.get(secKey);
+      let reusable = Boolean(cached && cached.rows.length === secRows.length);
+      if (reusable && cached) {
+        for (let i = 0; i < secRows.length; i++) {
+          if (cached.rows[i] !== secRows[i]) {
+            reusable = false;
+            break;
+          }
+        }
+      }
+
+      if (reusable && cached) {
+        nextBySection.set(secKey, cached);
+        cached.resultsById.forEach((res: ComputedStudentResult, id: string) => {
+          mergedById.set(id, res);
+        });
+      } else {
+        const secResults = computeClassResults(
+          secRows,
+          baseExamConfig.subjects,
+          baseExamConfig.totalFormula,
+          baseExamConfig.customFormula,
+          baseExamConfig.resultCriteria,
+          baseExamConfig.classOverrides,
+          examCode
+        );
+        const secResMap = new Map<string, ComputedStudentResult>();
+        for (let i = 0; i < secResults.length; i++) {
+          const item = secResults[i];
+          secResMap.set(item.student.id, item);
+          mergedById.set(item.student.id, item);
+        }
+        nextBySection.set(secKey, { rows: secRows, resultsById: secResMap });
+      }
+    });
+
+    sectionResultsCacheRef.current = {
+      configDeps: {
+        subjects: baseExamConfig.subjects,
+        totalFormula: baseExamConfig.totalFormula,
+        customFormula: baseExamConfig.customFormula,
+        resultCriteria: baseExamConfig.resultCriteria,
+        classOverrides: baseExamConfig.classOverrides,
+        examCode,
+      },
+      bySection: nextBySection,
+    };
+
+    const ordered: ComputedStudentResult[] = [];
+    for (let i = 0; i < students.length; i++) {
+      const item = mergedById.get(students[i].id);
+      if (item) ordered.push(item);
+    }
+    return ordered;
+  }, [
+    students,
+    baseExamConfig.subjects,
+    baseExamConfig.totalFormula,
+    baseExamConfig.customFormula,
+    baseExamConfig.resultCriteria,
+    baseExamConfig.classOverrides,
+    baseExamConfig.code,
+    selectedExam,
+  ]);
 
   const computedResultsMap = useMemo(() => {
     const map = new Map<string, ComputedStudentResult>();
@@ -2750,6 +4631,47 @@ export default function SchoolErpPage({
     }
     return map;
   }, [computedResults]);
+
+  const batchPrintMainResults = useMemo(() => {
+    if (effectiveActiveTab !== 'reportcards') return [];
+    return computedResults
+      .filter((r) => {
+        if (userRole === 'teacher' && !isClassTeacherForSection(r.student.section, 'teacher', teacherProfile)) {
+          return false;
+        }
+        return selectedClass === 'all' ? true : r.student.section === selectedClass;
+      })
+      .sort((a, b) => (parseInt(a.student.rollNo, 10) || 0) - (parseInt(b.student.rollNo, 10) || 0));
+  }, [effectiveActiveTab, computedResults, userRole, teacherProfile, selectedClass]);
+
+  const handleBatchPrintMainViewWithWebFonts = async () => {
+    if (!activeCustomTemplateForSelectedExam || batchPrintMainResults.length === 0) {
+      showToast('No accessible report cards available to batch print.');
+      return;
+    }
+    setIsBatchPrintingMainView(true);
+    try {
+      if (typeof document !== 'undefined' && document.fonts?.ready) {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise((resolve) => setTimeout(resolve, 250)),
+        ]);
+      }
+    } catch {
+      // ignore font readiness timeout
+    }
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      setIsBatchPrintingMainView(false);
+    };
+    window.addEventListener('afterprint', cleanup, { once: true });
+    setTimeout(() => {
+      window.print();
+      setTimeout(cleanup, 1200);
+    }, 150);
+  };
 
   const handleCopyStudentSummary = (student: StudentReportRow) => {
     const canSeeOverall =
@@ -2766,14 +4688,42 @@ export default function SchoolErpPage({
     setContextMenu(null);
   };
 
-  // Subject statistics for insights
-  const subjectStats = useMemo(() => {
-    const targetStudents =
-      selectedClass === 'all'
-        ? students
-        : students.filter((s) => s.section === selectedClass);
-    return computeSubjectStatistics(targetStudents, activeSubjects);
-  }, [students, selectedClass, activeSubjects]);
+  // Post-1h edited mark cells (fetched for active exam & merged live on /api/marks save)
+  const [editedMarkCells, setEditedMarkCells] = useState<EditedMarkCellRecord[]>([]);
+  const loadEditedMarkCellsRef = useRef<((examIdOverride?: string) => Promise<void>) | null>(null);
+
+  const loadEditedMarkCells = useCallback(
+    async (examIdOverride?: string) => {
+      const targetExam = (examIdOverride || selectedExamRef.current || selectedExam || '').trim();
+      if (!targetExam) return;
+      try {
+        const res = await fetch(
+          `/api/db/audit-trail?mode=edited-cells&examId=${encodeURIComponent(targetExam)}`,
+          {
+            cache: 'no-store',
+            headers: { ...getAdminAuthHeaders() },
+          }
+        );
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (data?.ok && Array.isArray(data.cells)) {
+          setEditedMarkCells(data.cells as EditedMarkCellRecord[]);
+        }
+      } catch {
+        // Non-blocking visual indicator refresh
+      }
+    },
+    [selectedExam]
+  );
+
+  useEffect(() => {
+    loadEditedMarkCellsRef.current = loadEditedMarkCells;
+  }, [loadEditedMarkCells]);
+
+  useEffect(() => {
+    if (!isStorageReady || !selectedExam) return;
+    void loadEditedMarkCells(selectedExam);
+  }, [isStorageReady, selectedExam, loadEditedMarkCells]);
 
   // Filtered & Sorted students for spreadsheet
   const processedStudents = useMemo(() => {
@@ -2784,12 +4734,12 @@ export default function SchoolErpPage({
         return false;
       }
 
-      // Search query
+      const qLower = String(deferredSearchQuery ?? '').toLowerCase();
       const matchSearch =
-        searchQuery === '' ||
-        stu.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        stu.rollNo.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        stu.section.toLowerCase().includes(searchQuery.toLowerCase());
+        qLower === '' ||
+        String(stu?.name ?? '').toLowerCase().includes(qLower) ||
+        String(stu?.rollNo ?? '').toLowerCase().includes(qLower) ||
+        String(stu?.section ?? '').toLowerCase().includes(qLower);
 
       if (!matchSearch) return false;
 
@@ -2856,7 +4806,7 @@ export default function SchoolErpPage({
       if (valA > valB) return sortAsc ? 1 : -1;
       return 0;
     });
-  }, [students, selectedClass, searchQuery, filterStatus, activeSubjects, sortField, sortAsc, computedResultsMap, showOverallColumns]);
+  }, [students, selectedClass, deferredSearchQuery, filterStatus, activeSubjects, sortField, sortAsc, computedResultsMap, showOverallColumns]);
 
   // Paginated students for smooth 60fps table rendering
   const paginatedStudents = useMemo(() => {
@@ -2869,6 +4819,39 @@ export default function SchoolErpPage({
     if (pageSize === 'all') return 1;
     return Math.ceil(processedStudents.length / pageSize) || 1;
   }, [processedStudents.length, pageSize]);
+
+  // Table-safe DOM row virtualizer for Marks Entry grids (activates when > 55 rows)
+  const marksVirtualizer = useTableVirtualizer({
+    containerRef: marksScrollContainerRef,
+    count: effectiveActiveTab === 'spreadsheet' ? paginatedStudents.length : 0,
+    rowHeight: 40,
+    overscan: 12,
+    threshold: 55,
+    headerHeight: selectedSubject === 'consolidated' ? 68 : 44,
+    resetKey: `${effectiveActiveTab}:${selectedClass}:${selectedExam}:${selectedSubject}:${currentPage}:${pageSize}`,
+  });
+
+  const editedMarkCellsMap = useMemo(() => {
+    const map = new Map<string, EditedMarkCellRecord>();
+    for (const cell of editedMarkCells) {
+      if (!cell || !cell.editedAfter1h || cell.examId !== selectedExam) continue;
+      map.set(`${cell.studentId}::${cell.subjectName}::${cell.componentKey}`, cell);
+    }
+    return map;
+  }, [editedMarkCells, selectedExam]);
+
+  const editedMarkBySubjectStudentMap = useMemo(() => {
+    const map = new Map<string, EditedMarkCellRecord>();
+    for (const cell of editedMarkCells) {
+      if (!cell || !cell.editedAfter1h || cell.examId !== selectedExam) continue;
+      const key = `${cell.studentId}::${cell.subjectName}`;
+      const existing = map.get(key);
+      if (!existing || cell.componentKey === '_total') {
+        map.set(key, cell);
+      }
+    }
+    return map;
+  }, [editedMarkCells, selectedExam]);
 
   // Normalized Excel Selection Range
   const normalizedRange = useMemo(() => {
@@ -2891,7 +4874,7 @@ export default function SchoolErpPage({
     let max = -Infinity;
 
     for (let r = minRow; r <= maxRow; r++) {
-      const student = processedStudents[r];
+      const student = paginatedStudents[r];
       if (!student) continue;
       for (let c = minCol; c <= maxCol; c++) {
         const colKey = activeGridColumnKeys[c];
@@ -2933,19 +4916,24 @@ export default function SchoolErpPage({
       min: count > 0 && min !== Infinity ? min : 0,
       max: count > 0 && max !== -Infinity ? max : 0,
     };
-  }, [normalizedRange, processedStudents, isSubjectWiseTable, activeGridColumnKeys, selectedSubject]);
+  }, [normalizedRange, paginatedStudents, isSubjectWiseTable, activeGridColumnKeys, selectedSubject]);
 
   // Clear all cells in selected range and synchronize breakdowns + stores
   const clearSelectedRange = () => {
+    if (!isCurrentExamEditable) {
+      showToast(`Locked exam (${selectedExam}): Teachers can only edit the Live Exam (${liveExamId}).`);
+      return;
+    }
     if (!normalizedRange) return;
-    pushUndoSnapshot(students);
+    const currentRoster = studentsRef.current;
+    pushUndoSnapshot(currentRoster);
     const { minRow, maxRow, minCol, maxCol } = normalizedRange;
-    const targetIds = processedStudents.slice(minRow, maxRow + 1).map((s) => s.id);
+    const targetIds = paginatedStudents.slice(minRow, maxRow + 1).map((s) => s.id);
 
     let clearedCount = 0;
     const deltas: MarkDeltaItem[] = [];
 
-    const updated = students.map((st) => {
+    const updated = currentRoster.map((st) => {
       if (!targetIds.includes(st.id)) return st;
 
       if (isSubjectWiseTable) {
@@ -2953,7 +4941,7 @@ export default function SchoolErpPage({
           return st;
         }
         const effectiveSub =
-          getEffectiveExamConfigForClass(baseExamConfig, st.section).subjects.find(
+          getEffectiveExamConfigForClass(baseExamConfig, st.section, classes).subjects.find(
             (sub) => sub.name.toLowerCase() === selectedSubject.toLowerCase()
           ) || activeSubConfig;
         const currentBd =
@@ -3033,6 +5021,7 @@ export default function SchoolErpPage({
       }
     });
 
+    studentsRef.current = updated;
     setStudents(updated);
     syncStoresForExam(selectedExam, updated);
     if (deltas.length > 0) {
@@ -3049,6 +5038,7 @@ export default function SchoolErpPage({
 
   // Helper to build Aptos-formatted Excel Worksheet with official School & Exam headers
   const buildAptosFormattedSheet = (
+    XLSX: typeof import('xlsx'),
     examCodeShort: string,
     subjectTitle: string,
     classSectionTitle: string,
@@ -3159,13 +5149,15 @@ export default function SchoolErpPage({
 
       const targetExamConfig: ExamConfig =
         effectiveClassScope && effectiveClassScope !== 'all' && effectiveClassScope !== '__NONE__'
-          ? getEffectiveExamConfigForClass(rawTargetConfig, effectiveClassScope)
+          ? getEffectiveExamConfigForClass(rawTargetConfig, effectiveClassScope, classes)
           : rawTargetConfig;
 
       const targetExamMarks =
         examIdToExport === selectedExam ? null : examMarksStore[examIdToExport] || {};
       const targetExamBreakdowns =
         examIdToExport === selectedExam ? null : examBreakdownsStore[examIdToExport] || {};
+      const targetExamRemarks =
+        examIdToExport === selectedExam ? null : examRemarksStore[examIdToExport];
 
       let studentsForExport: StudentReportRow[] = students.map((s) => ({
         ...s,
@@ -3173,6 +5165,14 @@ export default function SchoolErpPage({
         breakdowns: targetExamBreakdowns
           ? targetExamBreakdowns[s.id] || {}
           : s.breakdowns,
+        ...(targetExamRemarks !== null
+          ? {
+              customRemarks: targetExamRemarks?.[s.id]?.customRemarks ?? '',
+              subjectRemarks: targetExamRemarks?.[s.id]?.subjectRemarks
+                ? { ...targetExamRemarks[s.id].subjectRemarks }
+                : {},
+            }
+          : {}),
       }));
 
       let effectiveSubjectScope = rawSubjectScope || 'all_consolidated';
@@ -3184,9 +5184,11 @@ export default function SchoolErpPage({
             if (isClassTeacherForSection(s.section, 'teacher', teacherProfile)) {
               return s;
             }
-            const effSubs = getEffectiveExamConfigForClass(rawTargetConfig, s.section).subjects.map(
-              (sub) => sub.name
-            );
+            const effSubs = getEffectiveExamConfigForClass(
+              rawTargetConfig,
+              s.section,
+              classes
+            ).subjects.map((sub) => sub.name);
             const visibleSubs = getVisibleSubjectsForClass(
               effSubs,
               s.section,
@@ -3235,78 +5237,80 @@ export default function SchoolErpPage({
       examConfigs,
       examMarksStore,
       examBreakdownsStore,
+      examRemarksStore,
       selectedExam,
       students,
       userRole,
       teacherProfile,
       visibleClassSections,
+      classes,
     ]
   );
 
-  // Export Master Excel Workbook (Subject Tabs in exact reference sheet format)
-  const handleExportMasterExcel = async () => {
-    const scoped = resolveScopedExportData(
+  // Shared scoped Excel export helper (lazy-loads xlsx + jszip only on click)
+  const runScopedExcelExport = async (
+    examId: string,
+    classScope: string,
+    subjectScope: string,
+    formatToast: (fileName: string, scoped: ReturnType<typeof resolveScopedExportData>) => string,
+    allowConsolidatedRedirect = false
+  ) => {
+    const scoped = resolveScopedExportData(examId, classScope || 'Diamond', subjectScope);
+    if (scoped.effectiveClassScope === '__NONE__') {
+      showToast('No mapped classes available to export');
+      return;
+    }
+    if (allowConsolidatedRedirect && scoped.effectiveSubjectScope === 'consolidated') {
+      const { downloadConsolidatedFormatExcel } = await import('@/lib/excel-export');
+      const fileName = await downloadConsolidatedFormatExcel({
+        students: scoped.studentsForExport,
+        examConfig: scoped.targetExamConfig,
+        examId,
+        classScope: scoped.effectiveClassScope,
+      });
+      if (userRole === 'admin') {
+        const today = markBackupCompletedToday();
+        setLastBackupDate(today);
+        setShowBackupReminder(false);
+      }
+      recordClientAuditEvent(
+        'export.excel',
+        `Downloaded Consolidated Marksheet (${fileName}) for ${examId}`,
+        examId
+      );
+      showToast(`Downloaded Consolidated Marksheet (${fileName})`);
+      return;
+    }
+    const { downloadReferenceFormatExcel } = await import('@/lib/excel-export');
+    const fileName = await downloadReferenceFormatExcel({
+      students: scoped.studentsForExport,
+      examConfig: scoped.targetExamConfig,
+      examId,
+      classScope: scoped.effectiveClassScope,
+      subjectScope: scoped.effectiveSubjectScope,
+    });
+    if (userRole === 'admin') {
+      const today = markBackupCompletedToday();
+      setLastBackupDate(today);
+      setShowBackupReminder(false);
+    }
+    recordClientAuditEvent(
+      'export.excel',
+      `Exported Excel Marksheet (${fileName}) for ${examId} · ${scoped.effectiveClassScope}`,
+      examId
+    );
+    showToast(formatToast(fileName, scoped));
+  };
+
+  // Export Master, Subject, Class, and Custom Matrix Excel Workbooks
+  const handleExportMasterExcel = () =>
+    runScopedExcelExport(
       selectedExam,
       selectedClass || 'Diamond',
-      'all_consolidated'
+      'all_consolidated',
+      (f) => `Downloaded Excel Marksheet (${f})`
     );
-    if (scoped.effectiveClassScope === '__NONE__') {
-      showToast('No mapped classes available to export');
-      return;
-    }
-    const fileName = await downloadReferenceFormatExcel({
-      students: scoped.studentsForExport,
-      examConfig: scoped.targetExamConfig,
-      examId: selectedExam,
-      classScope: scoped.effectiveClassScope,
-      subjectScope: scoped.effectiveSubjectScope,
-    });
-    showToast(`Downloaded Excel Marksheet (${fileName})`);
-  };
 
-  // Export Subject-Wise Excel File
-  const handleExportSubjectExcel = async (subjectName: string) => {
-    const scoped = resolveScopedExportData(
-      selectedExam,
-      selectedClass || 'Diamond',
-      subjectName
-    );
-    if (scoped.effectiveClassScope === '__NONE__') {
-      showToast('No mapped classes available to export');
-      return;
-    }
-    const fileName = await downloadReferenceFormatExcel({
-      students: scoped.studentsForExport,
-      examConfig: scoped.targetExamConfig,
-      examId: selectedExam,
-      classScope: scoped.effectiveClassScope,
-      subjectScope: scoped.effectiveSubjectScope,
-    });
-    showToast(`Downloaded ${scoped.effectiveSubjectScope} Excel Sheet (${fileName})`);
-  };
-
-  // Export Class-Wise Excel File
-  const handleExportClassExcel = async (className: string) => {
-    const scoped = resolveScopedExportData(
-      selectedExam,
-      className || 'Diamond',
-      'all_consolidated'
-    );
-    if (scoped.effectiveClassScope === '__NONE__') {
-      showToast('No mapped classes available to export');
-      return;
-    }
-    const fileName = await downloadReferenceFormatExcel({
-      students: scoped.studentsForExport,
-      examConfig: scoped.targetExamConfig,
-      examId: selectedExam,
-      classScope: scoped.effectiveClassScope,
-      subjectScope: scoped.effectiveSubjectScope,
-    });
-    showToast(`Downloaded Class ${scoped.effectiveClassScope} Excel Sheet (${fileName})`);
-  };
-
-  // Download Custom Excel Matrix in exact format of sheet 1FuU-gS2AxSG81nDnwSOL5NFlV4PlZ99tCevzmIsgot8
   const handleCustomMatrixExport = async () => {
     const targetEx = exportExam || selectedExam;
     const scoped = resolveScopedExportData(
@@ -3318,12 +5322,11 @@ export default function SchoolErpPage({
       showToast('No mapped classes available to export');
       return;
     }
-
     if (scoped.effectiveSubjectScope === 'consolidated') {
       await handleDownloadConsolidatedSheet();
       return;
     }
-
+    const { downloadReferenceFormatExcel } = await import('@/lib/excel-export');
     const fileName = await downloadReferenceFormatExcel({
       students: scoped.studentsForExport,
       examConfig: scoped.targetExamConfig,
@@ -3331,6 +5334,16 @@ export default function SchoolErpPage({
       classScope: scoped.effectiveClassScope,
       subjectScope: scoped.effectiveSubjectScope,
     });
+    if (userRole === 'admin') {
+      const today = markBackupCompletedToday();
+      setLastBackupDate(today);
+      setShowBackupReminder(false);
+    }
+    recordClientAuditEvent(
+      'export.excel',
+      `Exported Custom Excel Marksheet (${fileName}) for ${targetEx}`,
+      targetEx
+    );
     showToast(`Downloaded Excel Marksheet (${fileName})`);
   };
 
@@ -3338,11 +5351,7 @@ export default function SchoolErpPage({
   const handleDownloadConsolidatedSheet = async () => {
     try {
       const targetEx = exportExam || selectedExam;
-      const scoped = resolveScopedExportData(
-        targetEx,
-        exportClass || 'Diamond',
-        'consolidated'
-      );
+      const scoped = resolveScopedExportData(targetEx, exportClass || 'Diamond', 'consolidated');
       if (scoped.effectiveClassScope === '__NONE__') {
         showToast('No mapped classes available to export');
         return;
@@ -3354,18 +5363,82 @@ export default function SchoolErpPage({
         showToast('Consolidated Sheet is only available to Admin or Class Teachers.');
         return;
       }
-
+      const { downloadConsolidatedFormatExcel } = await import('@/lib/excel-export');
       const fileName = await downloadConsolidatedFormatExcel({
         students: scoped.studentsForExport,
         examConfig: scoped.targetExamConfig,
         examId: targetEx,
         classScope: scoped.effectiveClassScope,
       });
+      if (userRole === 'admin') {
+        const today = markBackupCompletedToday();
+        setLastBackupDate(today);
+        setShowBackupReminder(false);
+      }
+      recordClientAuditEvent(
+        'export.excel',
+        `Downloaded Consolidated Marksheet (${fileName}) for ${targetEx}`,
+        targetEx
+      );
       showToast(`Downloaded Consolidated Marksheet (${fileName})`);
     } catch (err) {
       console.error('Error downloading consolidated marksheet:', err);
       showToast('Failed to download consolidated marksheet');
     }
+  };
+
+  const handleQuickFullBackupDownload = async () => {
+    if (userRole !== 'admin' || isDownloadingFullBackup) return;
+    setIsDownloadingFullBackup(true);
+    try {
+      const res = await fetch('/api/db/backup?format=zip', {
+        cache: 'no-store',
+        headers: { ...getAdminAuthHeaders() },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        showToast(errData?.error || 'Could not download full backup.');
+        return;
+      }
+      const blob = await res.blob();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `school-erp-archive-${dateStamp}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      const today = markBackupCompletedToday();
+      setLastBackupDate(today);
+      setShowBackupReminder(false);
+      showToast('Full safety backup downloaded to your computer.');
+    } catch {
+      showToast('Could not download backup — please check your connection.');
+    } finally {
+      setIsDownloadingFullBackup(false);
+    }
+  };
+
+  const handleQuickExcelBackupDownload = async () => {
+    if (userRole !== 'admin' || isDownloadingExcelBackup) return;
+    setIsDownloadingExcelBackup(true);
+    try {
+      await handleExportMasterExcel();
+      const today = markBackupCompletedToday();
+      setLastBackupDate(today);
+      setShowBackupReminder(false);
+    } catch {
+      showToast('Could not export Excel sheet right now.');
+    } finally {
+      setIsDownloadingExcelBackup(false);
+    }
+  };
+
+  const handleDismissBackupReminder = () => {
+    snoozeBackupReminderToday();
+    setShowBackupReminder(false);
   };
 
   // Robust clipboard copy with textarea fallback for iframes / sandboxes
@@ -3399,7 +5472,7 @@ export default function SchoolErpPage({
   const copySelectedRange = () => {
     if (!normalizedRange) {
       if (focusedCell) {
-        const student = processedStudents[focusedCell.rowIdx];
+        const student = paginatedStudents[focusedCell.rowIdx];
         if (student) {
           let val: any = '';
           if (isSubjectWiseTable) {
@@ -3425,7 +5498,7 @@ export default function SchoolErpPage({
     const lines: string[] = [];
 
     for (let r = minRow; r <= maxRow; r++) {
-      const student = processedStudents[r];
+      const student = paginatedStudents[r];
       if (!student) continue;
       const rowVals: string[] = [];
       const bd = isSubjectWiseTable
@@ -3576,6 +5649,8 @@ export default function SchoolErpPage({
     let highest = 0;
     let highestStudent = '';
     let passCount = 0;
+    let failCount = 0;
+    let gradedCount = 0;
     const gradeCounts: Record<string, number> = {
       A1: 0,
       A2: 0,
@@ -3592,6 +5667,8 @@ export default function SchoolErpPage({
       if (subjectScopedOnly) {
         if (!singleSubject) return;
         const markVal = stu.marks[singleSubject.name];
+        if (markVal === null || markVal === undefined || (markVal as unknown) === '') return;
+        gradedCount++;
         const maxM = singleSubject.maxMarks || 100;
         const passM = singleSubject.passMarks || 33;
         const numVal = typeof markVal === 'number' ? markVal : 0;
@@ -3603,9 +5680,18 @@ export default function SchoolErpPage({
         }
         if (typeof markVal === 'number' && markVal >= passM) {
           passCount++;
+        } else {
+          failCount++;
         }
         return;
       }
+
+      const hasAnyMark = activeSubjects.some((sub) => {
+        const v = stu.marks[sub.name];
+        return v !== null && v !== undefined && (v as unknown) !== '';
+      });
+      if (!hasAnyMark) return;
+      gradedCount++;
 
       const res = computedResultsMap.get(stu.id);
       if (!res) return;
@@ -3615,20 +5701,22 @@ export default function SchoolErpPage({
         highestStudent = res.student.name;
       }
       if (res.status === 'PASS') passCount++;
+      else failCount++;
       if (gradeCounts[res.grade] !== undefined) {
         gradeCounts[res.grade]++;
       }
     });
 
-    const failCount = totalCount - passCount;
+    const denom = gradedCount > 0 ? gradedCount : 0;
 
     return {
-      avg: (totalPct / totalCount).toFixed(2),
+      avg: denom > 0 ? (totalPct / denom).toFixed(2) : '0.00',
       highest: highest.toFixed(2),
       highestStudent: highestStudent || 'N/A',
-      passRate: Math.round((passCount / totalCount) * 100),
+      passRate: denom > 0 ? Math.round((passCount / denom) * 100) : 0,
       passCount,
       failCount,
+      gradedCount,
       totalCount,
       gradeCounts,
     };
@@ -3639,43 +5727,6 @@ export default function SchoolErpPage({
     isClassTeacherOfSelectedClass,
     activeSubjects,
   ]);
-
-  // Class Comparison Data for Analytics Modal (memoized)
-  const classComparisonStats = useMemo(
-    () =>
-      dynamicClassSections.map((clsName) => {
-        const clsStudents = students.filter((s) => s.section === clsName);
-        if (clsStudents.length === 0) {
-          return { name: clsName, count: 0, avg: '0.00', highest: '0.00', topper: 'N/A', passRate: 0 };
-        }
-
-        let totalPct = 0;
-        let highest = 0;
-        let topper = '';
-        let passCount = 0;
-
-        clsStudents.forEach((stu) => {
-          const res = computedResultsMap.get(stu.id);
-          if (!res) return;
-          totalPct += res.percentage;
-          if (res.percentage > highest) {
-            highest = res.percentage;
-            topper = stu.name;
-          }
-          if (res.status === 'PASS') passCount++;
-        });
-
-        return {
-          name: clsName,
-          count: clsStudents.length,
-          avg: (totalPct / clsStudents.length).toFixed(2),
-          highest: highest.toFixed(2),
-          topper,
-          passRate: Math.round((passCount / clsStudents.length) * 100),
-        };
-      }),
-    [students, computedResultsMap, dynamicClassSections]
-  );
 
   // Column sort toggle (ignores click if user just dragged the header to scroll)
   const toggleSort = (field: SortField) => {
@@ -3692,25 +5743,116 @@ export default function SchoolErpPage({
   };
 
   // Update cell mark handler with undo snapshot, AB typing preservation, per-student clamping, and synchronized breakdown
-  const handleMarkChange = (studentId: string, subjectName: string, value: string, recordUndo = true) => {
-    const targetStu = students.find((s) => s.id === studentId);
+  const handleMarkChange = (
+    studentId: string,
+    subjectName: string,
+    value: string,
+    recordUndo = true,
+    targetExamId?: string
+  ) => {
+    const effectiveExam = targetExamId || selectedExamRef.current;
+    const canEditTargetExam = isSpecialistTeacher
+      ? false
+      : canUserEditExam(effectiveExam, liveExamIdRef.current, userRole);
+    if (!canEditTargetExam) {
+      showToast(`Locked exam (${effectiveExam}): Teachers can only edit the Live Exam (${liveExamIdRef.current}).`);
+      return;
+    }
+
+    const currentRoster = studentsRef.current;
+    const targetStu = currentRoster.find((s) => s.id === studentId);
     if (
       targetStu &&
-      !canUserEditSubjectInClass(targetStu.section, subjectName, userRole, teacherProfile)
+      !canUserEditSubjectInClass(targetStu.section, subjectName, userRole, teacherProfileRef.current)
     ) {
       showToast('View-only access: Class Teachers cannot modify marks for unmapped subjects.');
       return;
     }
-    if (recordUndo) {
-      pushUndoSnapshot(students);
-    }
-    const subConfig = activeSubjects.find((s) => s.name === subjectName);
-    let emittedDelta: MarkDeltaItem | null = null;
 
-    const updatedStudents = students.map((s) => {
+    const examCfgForTarget =
+      examConfigsRef.current[effectiveExam] ||
+      INITIAL_EXAM_CONFIGS[effectiveExam] ||
+      baseExamConfig;
+    const currentClasses = classesRef.current;
+    const subConfig = examCfgForTarget.subjects.find((s) => s.name === subjectName);
+
+    // Off-exam flush (e.g. pending input flushed right as user switched to another exam)
+    if (effectiveExam !== selectedExamRef.current) {
+      if (!targetStu) return;
+      const effectiveSub =
+        getEffectiveExamConfigForClass(examCfgForTarget, targetStu.section, currentClasses).subjects.find(
+          (sub) => sub.name === subjectName
+        ) || subConfig;
+      const maxMark = effectiveSub?.maxMarks ?? 100;
+      const prevMark =
+        examMarksStoreRef.current[effectiveExam]?.[studentId]?.[subjectName] ?? null;
+      const parsed = parseSpreadsheetMarkInput(value, maxMark, prevMark);
+      if (!parsed.valid) return;
+      const newMark = parsed.value;
+      if (newMark === prevMark) return;
+
+      const prevBd = examBreakdownsStoreRef.current[effectiveExam]?.[studentId]?.[subjectName];
+      const nextBd = syncBreakdownWithTotal(
+        newMark,
+        subjectName,
+        targetStu.section,
+        effectiveSub?.components,
+        prevBd
+      );
+      setExamMarksStore((prev) => {
+        const prevExamMap = prev[effectiveExam] || {};
+        const next = {
+          ...prev,
+          [effectiveExam]: {
+            ...prevExamMap,
+            [studentId]: {
+              ...(prevExamMap[studentId] || {}),
+              [subjectName]: newMark,
+            },
+          },
+        };
+        examMarksStoreRef.current = next;
+        return next;
+      });
+      setExamBreakdownsStore((prev) => {
+        const prevExamBd = prev[effectiveExam] || {};
+        const nextStuBd = { ...(prevExamBd[studentId] || {}) };
+        if (nextBd) {
+          nextStuBd[subjectName] = nextBd;
+        } else {
+          delete nextStuBd[subjectName];
+        }
+        const next = {
+          ...prev,
+          [effectiveExam]: {
+            ...prevExamBd,
+            [studentId]: nextStuBd,
+          },
+        };
+        examBreakdownsStoreRef.current = next;
+        return next;
+      });
+      sendInstantMarkDeltas([
+        {
+          kind: 'subject_mark',
+          studentId,
+          examId: effectiveExam,
+          subject: subjectName,
+          value: newMark,
+          breakdown: nextBd,
+        },
+      ]);
+      triggerAutoSync(currentRoster, effectiveExam);
+      return;
+    }
+
+    let emittedDelta: MarkDeltaItem | null = null;
+    let updatedStudentRow: StudentReportRow | null = null;
+
+    const updatedStudents = currentRoster.map((s) => {
       if (s.id !== studentId) return s;
       const effectiveSub =
-        getEffectiveExamConfigForClass(baseExamConfig, s.section).subjects.find(
+        getEffectiveExamConfigForClass(examCfgForTarget, s.section, currentClasses).subjects.find(
           (sub) => sub.name === subjectName
         ) || subConfig;
       const maxMark = effectiveSub?.maxMarks ?? 100;
@@ -3718,6 +5860,7 @@ export default function SchoolErpPage({
       const parsed = parseSpreadsheetMarkInput(value, maxMark, prevMark);
       if (!parsed.valid) return s;
       const newMark = parsed.value;
+      if (newMark === prevMark) return s;
 
       const nextBd = syncBreakdownWithTotal(
         newMark,
@@ -3735,12 +5878,12 @@ export default function SchoolErpPage({
       emittedDelta = {
         kind: 'subject_mark',
         studentId,
-        examId: selectedExam,
+        examId: effectiveExam,
         subject: subjectName,
         value: newMark,
         breakdown: nextBd,
       };
-      return {
+      updatedStudentRow = {
         ...s,
         marks: {
           ...s.marks,
@@ -3748,12 +5891,18 @@ export default function SchoolErpPage({
         },
         breakdowns: nextBreakdowns,
       };
+      return updatedStudentRow;
     });
 
-    if (!emittedDelta) return;
+    if (!emittedDelta || !updatedStudentRow) return;
 
+    if (recordUndo) {
+      pushUndoSnapshot(currentRoster);
+    }
+
+    studentsRef.current = updatedStudents;
     setStudents(updatedStudents);
-    syncStoresForExam(selectedExam, updatedStudents);
+    syncSingleStudentToExamStore(effectiveExam, updatedStudentRow, false);
     sendInstantMarkDeltas([emittedDelta], updatedStudents);
 
     // Automatically synchronize marks to connected Google Sheet
@@ -3766,35 +5915,49 @@ export default function SchoolErpPage({
       subjectName: string,
       field: string,
       value: string,
-      recordUndo = true
+      recordUndo = true,
+      targetExamId?: string
     ) => {
-      const targetStu = students.find((s) => s.id === studentId);
+      const effectiveExam = targetExamId || selectedExamRef.current;
+      const canEditTargetExam = isSpecialistTeacher
+        ? false
+        : canUserEditExam(effectiveExam, liveExamIdRef.current, userRole);
+      if (!canEditTargetExam) {
+        showToast(`Locked exam (${effectiveExam}): Teachers can only edit the Live Exam (${liveExamIdRef.current}).`);
+        return;
+      }
+      const currentRoster = studentsRef.current;
+      const targetStu = currentRoster.find((s) => s.id === studentId);
       if (
         targetStu &&
-        !canUserEditSubjectInClass(targetStu.section, subjectName, userRole, teacherProfile)
+        !canUserEditSubjectInClass(targetStu.section, subjectName, userRole, teacherProfileRef.current)
       ) {
         showToast('View-only access: Class Teachers cannot modify marks for unmapped subjects.');
         return;
       }
-      if (recordUndo) {
-        pushUndoSnapshot(students);
-      }
 
-      const subConfig = activeSubjects.find(
+      const examCfgForTarget =
+        examConfigsRef.current[effectiveExam] ||
+        INITIAL_EXAM_CONFIGS[effectiveExam] ||
+        baseExamConfig;
+      const currentClasses = classesRef.current;
+      const subConfig = examCfgForTarget.subjects.find(
         (s) => s.name.toLowerCase() === subjectName.toLowerCase()
       );
-      let emittedDelta: MarkDeltaItem | null = null;
 
-      const updatedStudents = students.map((s) => {
-        if (s.id !== studentId) return s;
+      const computeUpdatedBreakdownAndTotal = (
+        sectionName: string,
+        existingMark: number | 'AB' | null | undefined,
+        existingBd: SubjectBreakdown | undefined
+      ) => {
         const effectiveSub =
-          getEffectiveExamConfigForClass(baseExamConfig, s.section).subjects.find(
+          getEffectiveExamConfigForClass(examCfgForTarget, sectionName, currentClasses).subjects.find(
             (sub) => sub.name.toLowerCase() === subjectName.toLowerCase()
           ) || subConfig;
         const customComp = effectiveSub?.components?.find((c) => c.key === field);
         let maxVal = customComp?.maxMarks ?? 100;
         if (!customComp) {
-          const isC9 = isClass9Section(s.section || '');
+          const isC9 = isClass9Section(sectionName || '');
           const isHindi = subjectName.toLowerCase() === 'hindi';
           if (isC9 && isHindi) {
             if (field === 'listening') maxVal = 20;
@@ -3818,11 +5981,11 @@ export default function SchoolErpPage({
         }
 
         const currentBd =
-          s.breakdowns?.[subjectName] ||
-          generateDefaultBreakdown(s.marks[subjectName], subjectName, s.section);
+          existingBd ||
+          generateDefaultBreakdown(existingMark ?? null, subjectName, sectionName);
         const prevFieldVal = currentBd[field];
         const parsed = parseSpreadsheetMarkInput(value, maxVal, prevFieldVal);
-        if (!parsed.valid) return s;
+        if (!parsed.valid) return null;
         const parsedVal = parsed.value;
 
         let nextBd: SubjectBreakdown = {
@@ -3839,14 +6002,28 @@ export default function SchoolErpPage({
               portfolio: 'AB',
             };
           } else if (typeof parsedVal === 'number') {
-            const q = Math.floor(parsedVal / 4);
-            const rem = parsedVal - q * 4;
+            const clampedInt = Math.min(20, Math.max(0, Math.round(parsedVal * 100) / 100));
+            const wholeUnits = Math.floor(clampedInt);
+            const frac = Math.round((clampedInt - wholeUnits) * 100) / 100;
+            const q = Math.floor(wholeUnits / 4);
+            const rem = wholeUnits - q * 4;
+            let pp = q + (rem > 0 ? 1 : 0);
+            let ma = q + (rem > 1 ? 1 : 0);
+            let se = q + (rem > 2 ? 1 : 0);
+            let pf = q;
+            if (frac > 0) {
+              if (pp + frac <= 5) pp = Math.round((pp + frac) * 100) / 100;
+              else if (ma + frac <= 5) ma = Math.round((ma + frac) * 100) / 100;
+              else if (se + frac <= 5) se = Math.round((se + frac) * 100) / 100;
+              else pf = Math.min(5, Math.round((pf + frac) * 100) / 100);
+            }
             nextBd = {
               ...nextBd,
-              penPaper: q + (rem > 0 ? 1 : 0),
-              multipleAssessment: q + (rem > 1 ? 1 : 0),
-              subjectEnrichment: q + (rem > 2 ? 1 : 0),
-              portfolio: q,
+              internalMarks: clampedInt,
+              penPaper: pp,
+              multipleAssessment: ma,
+              subjectEnrichment: se,
+              portfolio: pf,
             };
           } else {
             nextBd = {
@@ -3874,22 +6051,99 @@ export default function SchoolErpPage({
             nextBd.internalMarks = 'AB';
           } else {
             nextBd.internalMarks =
-              (typeof pp === 'number' ? pp : 0) +
-              (typeof ma === 'number' ? ma : 0) +
-              (typeof se === 'number' ? se : 0) +
-              (typeof pf === 'number' ? pf : 0);
+              Math.round(
+                ((typeof pp === 'number' ? pp : 0) +
+                  (typeof ma === 'number' ? ma : 0) +
+                  (typeof se === 'number' ? se : 0) +
+                  (typeof pf === 'number' ? pf : 0)) *
+                  100
+              ) / 100;
           }
         }
         const newTotal = computeSubjectTotalFromBreakdown(
           subjectName,
-          s.section,
+          sectionName,
           nextBd,
           effectiveSub?.components
         );
-        const nextBreakdowns = { ...(s.breakdowns || {}) };
         const hasAnyBd = Object.values(nextBd).some(
           (v) => v !== null && v !== undefined && v !== ('' as unknown)
         );
+        return { nextBd, newTotal, hasAnyBd };
+      };
+
+      // Off-exam flush safety
+      if (effectiveExam !== selectedExamRef.current) {
+        if (!targetStu) return;
+        const prevMark = examMarksStoreRef.current[effectiveExam]?.[studentId]?.[subjectName] ?? null;
+        const prevBd = examBreakdownsStoreRef.current[effectiveExam]?.[studentId]?.[subjectName];
+        const res = computeUpdatedBreakdownAndTotal(targetStu.section, prevMark, prevBd);
+        if (!res) return;
+        const { nextBd, newTotal, hasAnyBd } = res;
+        setExamMarksStore((prev) => {
+          const prevExamMap = prev[effectiveExam] || {};
+          const next = {
+            ...prev,
+            [effectiveExam]: {
+              ...prevExamMap,
+              [studentId]: {
+                ...(prevExamMap[studentId] || {}),
+                [subjectName]: newTotal,
+              },
+            },
+          };
+          examMarksStoreRef.current = next;
+          return next;
+        });
+        setExamBreakdownsStore((prev) => {
+          const prevExamBd = prev[effectiveExam] || {};
+          const nextStuBd = { ...(prevExamBd[studentId] || {}) };
+          if (newTotal === null && !hasAnyBd) {
+            delete nextStuBd[subjectName];
+          } else {
+            nextStuBd[subjectName] = nextBd;
+          }
+          const next = {
+            ...prev,
+            [effectiveExam]: {
+              ...prevExamBd,
+              [studentId]: nextStuBd,
+            },
+          };
+          examBreakdownsStoreRef.current = next;
+          return next;
+        });
+        sendInstantMarkDeltas([
+          {
+            kind: 'internal_breakdown',
+            studentId,
+            examId: effectiveExam,
+            subject: subjectName,
+            breakdown: hasAnyBd || newTotal !== null ? nextBd : {},
+            total: newTotal,
+          },
+        ]);
+        triggerAutoSync(currentRoster, effectiveExam);
+        return;
+      }
+
+      if (recordUndo) {
+        pushUndoSnapshot(currentRoster);
+      }
+
+      let emittedDelta: MarkDeltaItem | null = null;
+      let updatedStudentRow: StudentReportRow | null = null;
+
+      const updatedStudents = currentRoster.map((s) => {
+        if (s.id !== studentId) return s;
+        const res = computeUpdatedBreakdownAndTotal(
+          s.section,
+          s.marks[subjectName],
+          s.breakdowns?.[subjectName]
+        );
+        if (!res) return s;
+        const { nextBd, newTotal, hasAnyBd } = res;
+        const nextBreakdowns = { ...(s.breakdowns || {}) };
         if (newTotal === null && !hasAnyBd) {
           delete nextBreakdowns[subjectName];
         } else {
@@ -3898,12 +6152,12 @@ export default function SchoolErpPage({
         emittedDelta = {
           kind: 'internal_breakdown',
           studentId,
-          examId: selectedExam,
+          examId: effectiveExam,
           subject: subjectName,
           breakdown: hasAnyBd || newTotal !== null ? nextBd : {},
           total: newTotal,
         };
-        return {
+        updatedStudentRow = {
           ...s,
           marks: {
             ...s.marks,
@@ -3911,16 +6165,18 @@ export default function SchoolErpPage({
           },
           breakdowns: nextBreakdowns,
         };
+        return updatedStudentRow;
       });
 
-      if (!emittedDelta) return;
+      if (!emittedDelta || !updatedStudentRow) return;
 
+      studentsRef.current = updatedStudents;
       setStudents(updatedStudents);
-      syncStoresForExam(selectedExam, updatedStudents);
+      syncSingleStudentToExamStore(effectiveExam, updatedStudentRow, false);
       sendInstantMarkDeltas([emittedDelta], updatedStudents);
       triggerAutoSync(updatedStudents);
     },
-    [students, activeSubjects, baseExamConfig, selectedExam, userRole, teacherProfile, showToast, sendInstantMarkDeltas, triggerAutoSync, pushUndoSnapshot, setStudents, syncStoresForExam]
+    [isSpecialistTeacher, baseExamConfig, userRole, showToast, sendInstantMarkDeltas, triggerAutoSync, pushUndoSnapshot, setStudents, syncSingleStudentToExamStore, setExamMarksStore, setExamBreakdownsStore]
   );
 
   // Ensure focused spreadsheet/remark cell stays clear of sticky top navbar and sticky left columns
@@ -3957,6 +6213,7 @@ export default function SchoolErpPage({
 
   const focusInternalCell = (targetRow: number, targetField: string) => {
     const colIdx = internalFieldKeys.indexOf(targetField);
+    flushBufferedMarkDeltas();
     isSelectingRef.current = false;
     setIsSelecting(false);
     replaceOnNextKeyRef.current = true;
@@ -3971,10 +6228,20 @@ export default function SchoolErpPage({
     if (paginatedStudents[targetRow]) {
       setSelectedStudentId(paginatedStudents[targetRow].id);
     }
-    const targetInput = cellInputRefs.current[`${targetRow}-${targetField}`];
-    if (targetInput) {
-      targetInput.focus({ preventScroll: true });
-      ensureCellVisible(targetInput);
+    const focusTarget = () => {
+      const targetInput = cellInputRefs.current[`${targetRow}-${targetField}`];
+      if (targetInput) {
+        targetInput.focus({ preventScroll: true });
+        ensureCellVisible(targetInput);
+        return true;
+      }
+      return false;
+    };
+    if (!focusTarget() && marksVirtualizer.isVirtualized) {
+      marksVirtualizer.scrollToIndex(targetRow);
+      window.requestAnimationFrame(() => {
+        focusTarget();
+      });
     }
   };
 
@@ -3996,7 +6263,11 @@ export default function SchoolErpPage({
       (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete')
     ) {
       e.preventDefault();
-      showToast('View-only access: Class Teachers cannot modify marks for unmapped subjects.');
+      showToast(
+        !isCurrentExamEditable
+          ? `Locked exam (${selectedExam}): Teachers can only edit the Live Exam (${liveExamId}).`
+          : 'View-only access: Class Teachers cannot modify marks for unmapped subjects.'
+      );
       return;
     }
 
@@ -4199,6 +6470,7 @@ export default function SchoolErpPage({
     const subjectKeys = displayedSubjects.map((s) => s.name);
     const targetCol = subjectKeys[targetColIdx];
     if (!targetCol) return;
+    flushBufferedMarkDeltas();
     isSelectingRef.current = false;
     setIsSelecting(false);
     replaceOnNextKeyRef.current = true;
@@ -4211,10 +6483,20 @@ export default function SchoolErpPage({
     if (paginatedStudents[targetRow]) {
       setSelectedStudentId(paginatedStudents[targetRow].id);
     }
-    const targetInput = cellInputRefs.current[`${targetRow}-${targetCol}`];
-    if (targetInput) {
-      targetInput.focus({ preventScroll: true });
-      ensureCellVisible(targetInput);
+    const focusTarget = () => {
+      const targetInput = cellInputRefs.current[`${targetRow}-${targetCol}`];
+      if (targetInput) {
+        targetInput.focus({ preventScroll: true });
+        ensureCellVisible(targetInput);
+        return true;
+      }
+      return false;
+    };
+    if (!focusTarget() && marksVirtualizer.isVirtualized) {
+      marksVirtualizer.scrollToIndex(targetRow);
+      window.requestAnimationFrame(() => {
+        focusTarget();
+      });
     }
   };
 
@@ -4238,7 +6520,11 @@ export default function SchoolErpPage({
         (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete')
       ) {
         e.preventDefault();
-        showToast('View-only access: Class Teachers cannot modify marks for unmapped subjects.');
+        showToast(
+          !isCurrentExamEditable
+            ? `Locked exam (${selectedExam}): Teachers can only edit the Live Exam (${liveExamId}).`
+            : 'View-only access: Class Teachers cannot modify marks for unmapped subjects.'
+        );
         return;
       }
     }
@@ -4454,6 +6740,10 @@ export default function SchoolErpPage({
   // Multi-cell paste from Excel / Google Sheets
   const handlePaste = (e: React.ClipboardEvent, startRowIdx: number, startColKey: string) => {
     e.preventDefault();
+    if (!isCurrentExamEditable) {
+      showToast(`Locked exam (${selectedExam}): Teachers can only paste marks into the Live Exam (${liveExamId}).`);
+      return;
+    }
     const clipboardData = e.clipboardData.getData('text');
     if (!clipboardData) return;
 
@@ -4464,8 +6754,9 @@ export default function SchoolErpPage({
       : activeGridColumnKeys.indexOf(startColKey);
     if (targetStartColIdx === -1) return;
 
-    const targetStudentIds = processedStudents.map((s) => s.id);
-    const updated = [...students];
+    const currentRoster = studentsRef.current;
+    const targetStudentIds = paginatedStudents.map((s) => s.id);
+    const updated = [...currentRoster];
     let pastedCellCount = 0;
     let blockedCellCount = 0;
     const deltas: MarkDeltaItem[] = [];
@@ -4487,7 +6778,7 @@ export default function SchoolErpPage({
           return;
         }
         const effectiveSub =
-          getEffectiveExamConfigForClass(baseExamConfig, st.section).subjects.find(
+          getEffectiveExamConfigForClass(baseExamConfig, st.section, classes).subjects.find(
             (sub) => sub.name.toLowerCase() === selectedSubject.toLowerCase()
           ) || activeSubConfig;
         const currentBd =
@@ -4516,7 +6807,7 @@ export default function SchoolErpPage({
           } else {
             const parsed = parseFloat(trimmed);
             if (!isNaN(parsed)) {
-              newVal = Math.min(maxMark, Math.max(0, parsed));
+              newVal = Math.min(maxMark, Math.max(0, Math.round(parsed * 100) / 100));
             }
           }
           if (newVal !== null) {
@@ -4534,6 +6825,15 @@ export default function SchoolErpPage({
           nextBd,
           effectiveSub?.components
         );
+        const hasAnyBd = Object.values(nextBd).some(
+          (v) => v !== null && v !== undefined && v !== ('' as unknown)
+        );
+        const nextBreakdowns = { ...(st.breakdowns || {}) };
+        if (newTotal === null && !hasAnyBd) {
+          delete nextBreakdowns[selectedSubject];
+        } else {
+          nextBreakdowns[selectedSubject] = nextBd;
+        }
 
         updated[studentIndex] = {
           ...st,
@@ -4541,10 +6841,7 @@ export default function SchoolErpPage({
             ...st.marks,
             [selectedSubject]: newTotal,
           },
-          breakdowns: {
-            ...(st.breakdowns || {}),
-            [selectedSubject]: nextBd,
-          },
+          breakdowns: nextBreakdowns,
         };
         if (rowPasted) {
           deltas.push({
@@ -4552,7 +6849,7 @@ export default function SchoolErpPage({
             studentId: st.id,
             examId: selectedExam,
             subject: selectedSubject,
-            breakdown: nextBd,
+            breakdown: hasAnyBd || newTotal !== null ? nextBd : {},
             total: newTotal,
           });
         }
@@ -4572,7 +6869,7 @@ export default function SchoolErpPage({
           }
           const subConfig = activeSubjects.find((s) => s.name === subName);
           const effectiveSub =
-            getEffectiveExamConfigForClass(baseExamConfig, st.section).subjects.find(
+            getEffectiveExamConfigForClass(baseExamConfig, st.section, classes).subjects.find(
               (sub) => sub.name === subName
             ) || subConfig;
           const maxMark = effectiveSub?.maxMarks ?? 100;
@@ -4585,7 +6882,7 @@ export default function SchoolErpPage({
           } else {
             const parsed = parseFloat(trimmed);
             if (!isNaN(parsed)) {
-              newMark = Math.min(maxMark, Math.max(0, parsed));
+              newMark = Math.min(maxMark, Math.max(0, Math.round(parsed * 100) / 100));
             }
           }
 
@@ -4631,7 +6928,8 @@ export default function SchoolErpPage({
       return;
     }
 
-    pushUndoSnapshot(students);
+    pushUndoSnapshot(currentRoster);
+    studentsRef.current = updated;
     setStudents(updated);
     syncStoresForExam(selectedExam, updated);
     if (deltas.length > 0) {
@@ -4660,10 +6958,15 @@ export default function SchoolErpPage({
     const cleanedStores = removeStudentFromErpStores(
       examMarksStore,
       examBreakdownsStore,
-      studentId
+      studentId,
+      examRemarksStore
     );
     setExamMarksStore(cleanedStores.examMarksStore);
     setExamBreakdownsStore(cleanedStores.examBreakdownsStore);
+    setExamRemarksStore(cleanedStores.examRemarksStore);
+    examMarksStoreRef.current = cleanedStores.examMarksStore;
+    examBreakdownsStoreRef.current = cleanedStores.examBreakdownsStore;
+    examRemarksStoreRef.current = cleanedStores.examRemarksStore;
     setStudents(updated);
     if (editingStudent?.id === studentId) {
       setEditingStudent(null);
@@ -4677,6 +6980,15 @@ export default function SchoolErpPage({
       );
       setSelectedStudentId(nextSameClass?.id || updated[0]?.id || '');
     }
+    sendInstantMarkDeltas(
+      [
+        {
+          kind: 'student_delete',
+          studentId,
+        },
+      ],
+      updated
+    );
     triggerAutoSync(updated);
     showToast(`Removed ${studentName} (Press Ctrl+Z to undo)`);
   };
@@ -4729,6 +7041,15 @@ export default function SchoolErpPage({
       });
       return next;
     });
+    sendInstantMarkDeltas(
+      [
+        {
+          kind: 'student_upsert',
+          student: res.createdStudent,
+        },
+      ],
+      res.nextStudents
+    );
     triggerAutoSync(res.nextStudents);
     showToast(`Added ${res.createdStudent.name} to ${res.createdStudent.section}`);
   };
@@ -4753,6 +7074,8 @@ export default function SchoolErpPage({
             ...(patch.height !== undefined ? { height: patch.height } : {}),
             ...(patch.weight !== undefined ? { weight: patch.weight } : {}),
             ...(patch.attendance !== undefined ? { attendance: patch.attendance } : {}),
+            ...(patch.photoUrl !== undefined ? { photoUrl: patch.photoUrl } : {}),
+            ...(patch.coScholastic !== undefined ? { coScholastic: patch.coScholastic } : {}),
           }
         : patch;
     const updated = students.map((s) =>
@@ -4769,6 +7092,8 @@ export default function SchoolErpPage({
       'height',
       'weight',
       'attendance',
+      'photoUrl',
+      'coScholastic',
     ]);
     const patchEntries = Object.entries(safePatch).filter(([, v]) => v !== undefined);
     if (
@@ -4808,6 +7133,8 @@ export default function SchoolErpPage({
               ...(rawPatch.height !== undefined ? { height: rawPatch.height } : {}),
               ...(rawPatch.weight !== undefined ? { weight: rawPatch.weight } : {}),
               ...(rawPatch.attendance !== undefined ? { attendance: rawPatch.attendance } : {}),
+              ...(rawPatch.photoUrl !== undefined ? { photoUrl: rawPatch.photoUrl } : {}),
+              ...(rawPatch.coScholastic !== undefined ? { coScholastic: rawPatch.coScholastic } : {}),
             }
           : rawPatch;
     }
@@ -4828,6 +7155,8 @@ export default function SchoolErpPage({
       'height',
       'weight',
       'attendance',
+      'photoUrl',
+      'coScholastic',
     ]);
     const patchEntriesList = Object.entries(allowedPatches);
     const canSendAllAsDeltas = patchEntriesList.every(([, p]) => {
@@ -4869,6 +7198,7 @@ export default function SchoolErpPage({
     if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
     pushUndoSnapshot(students);
     let runningStudents = students;
+    const createdStudentsList: StudentReportRow[] = [];
     const marksAdds: Record<string, Record<string, Record<string, number | 'AB' | null>>> = {};
     const bdsAdds: Record<string, Record<string, Record<string, SubjectBreakdown>>> = {};
 
@@ -4881,6 +7211,7 @@ export default function SchoolErpPage({
         ...input,
       });
       runningStudents = res.nextStudents;
+      createdStudentsList.push(res.createdStudent);
       Object.entries(res.examMarksStoreUpdates).forEach(([exId, marksMap]) => {
         if (!marksAdds[exId]) marksAdds[exId] = {};
         marksAdds[exId][res.createdStudent.id] = marksMap;
@@ -4906,6 +7237,15 @@ export default function SchoolErpPage({
       });
       return next;
     });
+    if (createdStudentsList.length > 0) {
+      sendInstantMarkDeltas(
+        createdStudentsList.map((student) => ({
+          kind: 'student_upsert' as const,
+          student,
+        })),
+        runningStudents
+      );
+    }
     triggerAutoSync(runningStudents);
   };
 
@@ -4948,6 +7288,7 @@ export default function SchoolErpPage({
     }
 
     let firstCreatedId = '';
+    const createdStudentsList: StudentReportRow[] = [];
     candidates.forEach((item) => {
       const res = createStudentRecord({
         students: runningStudents,
@@ -4958,6 +7299,7 @@ export default function SchoolErpPage({
         ...item,
       });
       if (!firstCreatedId) firstCreatedId = res.createdStudent.id;
+      createdStudentsList.push(res.createdStudent);
       runningStudents = res.nextStudents;
       Object.entries(res.examMarksStoreUpdates).forEach(([exId, marksMap]) => {
         nextMarksStore[exId] = {
@@ -4979,6 +7321,22 @@ export default function SchoolErpPage({
     if (removedIds.has(selectedStudentId)) {
       setSelectedStudentId(firstCreatedId || runningStudents[0]?.id || '');
     }
+    const importDeltas: MarkDeltaItem[] = [
+      ...Array.from(removedIds).map((sid) => ({
+        kind: 'student_delete' as const,
+        examId: selectedExam,
+        studentId: sid,
+      })),
+      ...createdStudentsList.map((stu) => ({
+        kind: 'student_upsert' as const,
+        examId: selectedExam,
+        studentId: stu.id,
+        student: stu,
+      })),
+    ];
+    if (importDeltas.length > 0) {
+      sendInstantMarkDeltas(importDeltas, runningStudents);
+    }
     triggerAutoSync(runningStudents);
     showToast(
       `${replaceExisting ? 'Replaced roster with' : 'Imported'} ${candidates.length} student${candidates.length === 1 ? '' : 's'} in ${formatClassGradeShortLabel(classes, targetSection)}`
@@ -4989,16 +7347,26 @@ export default function SchoolErpPage({
     if (!canManageSectionRoster(section)) return;
     if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
     pushUndoSnapshot(students);
+    const attendanceDeltas: MarkDeltaItem[] = [];
     const updated = students.map((s) => {
       if (s.section !== section) return s;
       const profile = getStudentPtProfile(s);
       const parsed = parseAttendanceParts(s.attendance || profile.attendance, outOf);
+      const nextAttendance = formatAttendanceParts(parsed.present || outOf, outOf);
+      attendanceDeltas.push({
+        kind: 'student_patch',
+        studentId: s.id,
+        patch: { attendance: nextAttendance },
+      });
       return {
         ...s,
-        attendance: formatAttendanceParts(parsed.present || outOf, outOf),
+        attendance: nextAttendance,
       };
     });
     setStudents(updated);
+    if (attendanceDeltas.length > 0) {
+      sendInstantMarkDeltas(attendanceDeltas, updated);
+    }
     triggerAutoSync(updated);
     showToast(`Updated Attendance Out Of to ${outOf} for ${section}`);
   };
@@ -5010,90 +7378,9 @@ export default function SchoolErpPage({
     }
   };
 
-  // Update remarks for a student
-  const handleUpdateRemarks = (studentId: string, remarks: string) => {
-    if (userRole !== 'admin') return;
-    pushUndoSnapshot(students);
-    const updated = students.map((s) =>
-      s.id === studentId ? updateStudentClassRemark(s, remarks) : s
-    );
-    setStudents(updated);
-    sendInstantMarkDeltas(
-      [
-        {
-          kind: 'student_remark',
-          studentId,
-          remark: remarks,
-        },
-      ],
-      updated
-    );
-    triggerAutoSync(updated);
-  };
-
-  // Auto-Generate Smart Remarks for All Students based on actual performance
-  const handleAutoGenerateRemarksForAll = () => {
-    if (userRole !== 'admin') return;
-    pushUndoSnapshot(students);
-    const updated = students.map((s) => {
-      const res = computedResults.find((r) => r.student.id === s.id);
-      if (!res) return s;
-
-      let generatedRemark = '';
-      if (res.percentage >= 90) {
-        generatedRemark = `Outstanding academic leadership with exceptional scores in Mathematics and Science. Keep excelling!`;
-      } else if (res.percentage >= 80) {
-        generatedRemark = `Consistent high achiever with commendable conceptual understanding and regular attendance.`;
-      } else if (res.percentage >= 70) {
-        generatedRemark = `Good scholastic progress across all disciplines. Consistent practice will elevate to top grades.`;
-      } else if (res.percentage >= 50) {
-        generatedRemark = `Capable student. Regular revision in written exams and active classroom focus will yield better scores.`;
-      } else if (res.status === 'FAIL' || res.status === 'ABSENT') {
-        generatedRemark = `Requires dedicated remedial revision and parent-teacher collaboration for upcoming evaluations.`;
-      } else {
-        generatedRemark = `Regular academic effort demonstrated. Continued perseverance recommended.`;
-      }
-
-      return { ...s, customRemarks: generatedRemark };
-    });
-    setStudents(updated);
-    triggerAutoSync(updated);
-    showToast('Auto-generated tailored academic remarks for all students');
-  };
-
-  // Export to Excel file (in exact format of reference sheet)
-  const handleExportExcel = async () => {
-    const scoped = resolveScopedExportData(
-      selectedExam,
-      selectedClass || 'Diamond',
-      selectedSubject === 'all' ? 'all_consolidated' : selectedSubject
-    );
-    if (scoped.effectiveClassScope === '__NONE__') {
-      showToast('No mapped classes available to export');
-      return;
-    }
-    if (scoped.effectiveSubjectScope === 'consolidated') {
-      const fileName = await downloadConsolidatedFormatExcel({
-        students: scoped.studentsForExport,
-        examConfig: scoped.targetExamConfig,
-        examId: selectedExam,
-        classScope: scoped.effectiveClassScope,
-      });
-      showToast(`Downloaded Consolidated Marksheet (${fileName})`);
-      return;
-    }
-    const fileName = await downloadReferenceFormatExcel({
-      students: scoped.studentsForExport,
-      examConfig: scoped.targetExamConfig,
-      examId: selectedExam,
-      classScope: scoped.effectiveClassScope,
-      subjectScope: scoped.effectiveSubjectScope,
-    });
-    showToast(`Downloaded Excel Marksheet (${fileName})`);
-  };
-
   // Download Sample Template
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
+    const XLSX = await import('xlsx');
     const templateData = [
       {
         'Roll No': '01',
@@ -5121,7 +7408,7 @@ export default function SchoolErpPage({
   };
 
   // Helper to download subject-wise upload template
-  const handleDownloadSubjectTemplate = (
+  const handleDownloadSubjectTemplate = async (
     subjectName: string,
     targetClassOverride?: string
   ) => {
@@ -5166,8 +7453,10 @@ export default function SchoolErpPage({
         ? 'All Classes (Grade 6 to 9)'
         : `${getClassNumberForSection(targetCls)} - ${targetCls}`;
 
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const ws = buildAptosFormattedSheet(
+      XLSX,
       selectedExam,
       `${subjectName} Marks Upload Template`,
       displayTitle,
@@ -5187,6 +7476,12 @@ export default function SchoolErpPage({
     targetClassName: string
   ) => {
     setUploadError(null);
+    if (!isCurrentExamEditable) {
+      setUploadError(
+        `Locked exam (${selectedExam}): Teachers can only import marks into the Live Exam (${liveExamId}).`
+      );
+      return;
+    }
     if (userRole === 'teacher') {
       if (targetClassName === 'all' || !editableClassSections.some((c) => sectionsMatch(c, targetClassName))) {
         setUploadError('You can only import marks for classes assigned to your subject.');
@@ -5203,8 +7498,9 @@ export default function SchoolErpPage({
 
     const reader = new FileReader();
 
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
+        const XLSX = await import('xlsx');
         const data = evt.target?.result;
         const workbook = XLSX.read(data, { type: 'binary' });
         const sheetNames = workbook.SheetNames;
@@ -5224,6 +7520,7 @@ export default function SchoolErpPage({
           return;
         }
 
+        const { parseImportedSpreadsheetRows } = await import('@/lib/excel-import');
         const importResult = parseImportedSpreadsheetRows({
           sheetNames,
           sheetsAoa,
@@ -5261,6 +7558,14 @@ export default function SchoolErpPage({
         pushUndoSnapshot(students);
         setStudents(filteredResult.students);
         syncStoresForExam(selectedExam, filteredResult.students);
+        const importDeltas = buildDiffMarkDeltasForStudents({
+          prevStudents: students,
+          nextStudents: filteredResult.students,
+          examId: selectedExam,
+        });
+        if (importDeltas.length > 0) {
+          sendInstantMarkDeltas(importDeltas, filteredResult.students);
+        }
         triggerAutoSync(filteredResult.students);
         setIsUploadModalOpen(false);
         showToast(
@@ -5277,7 +7582,7 @@ export default function SchoolErpPage({
   };
 
   // PDF Single Download
-  const handleDownloadPDF = async () => {
+  const handleDownloadPDF = async (templateOverride?: ReportCardTemplateConfig) => {
     if (!activeStudentResult) return;
     if (
       userRole === 'teacher' &&
@@ -5286,11 +7591,24 @@ export default function SchoolErpPage({
       showToast('Full report card downloads are restricted to Admin or the Class Teacher.');
       return;
     }
+    const effectiveTemplate =
+      templateOverride &&
+      typeof (templateOverride as ReportCardTemplateConfig).id === 'string'
+        ? templateOverride
+        : activeCustomTemplateForSelectedExam;
     setIsExporting(true);
     try {
-      downloadSinglePDF(
-        { ...SVA_EXAM_INFO, examName: currentExamConfig.name, examCode: selectedExam },
-        activeStudentResult
+      const { downloadSinglePDF } = await import('@/lib/fast-pdf');
+      await downloadSinglePDF(
+        { ...activeExamInfo, examName: currentExamConfig.name, examCode: selectedExam },
+        activeStudentResult,
+        effectiveTemplate,
+        { allExamMarks: examMarksStore, examConfigs }
+      );
+      recordClientAuditEvent(
+        'export.pdf',
+        `Downloaded Report Card PDF for ${activeStudentResult.student.name} (${selectedExam})`,
+        activeStudentResult.student.id
       );
       showToast(`Downloaded PDF for ${activeStudentResult.student.name}`);
     } catch {
@@ -5300,12 +7618,104 @@ export default function SchoolErpPage({
     }
   };
 
+  const handleCopyParentShareSlip = async () => {
+    if (!activeStudentResult) return;
+    if (
+      userRole === 'teacher' &&
+      !isClassTeacherForSection(activeStudentResult.student.section, 'teacher', teacherProfile)
+    ) {
+      showToast('Parent result slips are restricted to Admin or the Class Teacher.');
+      return;
+    }
+    const { buildParentShareSummaryText } = await import('@/lib/report-card-template');
+    const summaryText = buildParentShareSummaryText({
+      examId: selectedExam,
+      examConfig: currentExamConfig,
+      examInfo: activeExamInfo,
+      result: activeStudentResult,
+    });
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(summaryText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = summaryText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      showToast(`Copied Parent WhatsApp/SMS slip for ${activeStudentResult.student.name}!`);
+    } catch {
+      showToast('Unable to copy slip automatically. Please allow clipboard access.');
+    }
+  };
+
+  const handleResizeStudentPhotoUpload = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onload = () => {
+        const targetW = 180;
+        const targetH = 220;
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
+        const srcRatio = img.width / Math.max(1, img.height);
+        const dstRatio = targetW / targetH;
+        let sx = 0;
+        let sy = 0;
+        let sw = img.width;
+        let sh = img.height;
+        if (srcRatio > dstRatio) {
+          sw = img.height * dstRatio;
+          sx = (img.width - sw) / 2;
+        } else {
+          sh = img.width / dstRatio;
+          sy = (img.height - sh) / 2;
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+        setEditingStudent((prev) => (prev ? { ...prev, photoUrl: dataUrl } : prev));
+        void uploadDataUrlImageToServer(
+          dataUrl,
+          'student-photo',
+          `${editingStudent?.rollNo || 'student'}-photo.jpg`
+        ).then((assetUrl) => {
+          if (assetUrl && assetUrl !== dataUrl) {
+            setEditingStudent((prev) =>
+              prev && prev.photoUrl === dataUrl ? { ...prev, photoUrl: assetUrl } : prev
+            );
+          }
+        });
+      };
+      if (typeof reader.result === 'string') {
+        img.src = reader.result;
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   // PDF Batch ZIP Download for current scope
-  const handleDownloadClassZip = async (isAll8Classes: boolean = false) => {
+  const handleDownloadClassZip = async (
+    isAll8Classes: boolean = false,
+    templateOverride?: ReportCardTemplateConfig
+  ) => {
     if (userRole === 'teacher' && isAll8Classes) {
       showToast('School-wide ZIP export is restricted to Admin.');
       return;
     }
+    const effectiveTemplate =
+      templateOverride &&
+      typeof (templateOverride as ReportCardTemplateConfig).id === 'string'
+        ? templateOverride
+        : activeCustomTemplateForSelectedExam;
     setIsExporting(true);
     try {
       const targetResults =
@@ -5329,10 +7739,18 @@ export default function SchoolErpPage({
           ? `SVA_ReportCards_All_8_Classes_${selectedExam}_${targetResults.length}_Students`
           : `SVA_ReportCards_${selectedClass}_${selectedExam}_${targetResults.length}_Students`;
 
+      const { downloadAllPDFsAsZip } = await import('@/lib/fast-pdf');
       await downloadAllPDFsAsZip(
-        { ...SVA_EXAM_INFO, examName: currentExamConfig.name, examCode: selectedExam },
+        { ...activeExamInfo, examName: currentExamConfig.name, examCode: selectedExam },
         targetResults,
-        zipName
+        zipName,
+        effectiveTemplate,
+        { allExamMarks: examMarksStore, examConfigs }
+      );
+      recordClientAuditEvent(
+        'export.pdf',
+        `Exported Report Cards ZIP (${targetResults.length} students, ${selectedExam})`,
+        selectedExam
       );
       showToast(`Generated ZIP with ${targetResults.length} report cards`);
     } catch {
@@ -5342,143 +7760,624 @@ export default function SchoolErpPage({
     }
   };
 
+  // Shared multi-page PDF batch compiler (lazy-loads fast-pdf engine on demand)
+  const runBatchReportCardPdf = async (
+    targetResults: ComputedStudentResult[],
+    fileName: string,
+    startMsg: string,
+    doneMsg: string,
+    templateOverride?: ReportCardTemplateConfig | null
+  ) => {
+    setIsExporting(true);
+    showToast(startMsg);
+    try {
+      const [{ downloadAllReportCardsSinglePDF }] = await Promise.all([
+        import('@/lib/fast-pdf'),
+        new Promise((r) => setTimeout(r, 100)),
+      ]);
+      await downloadAllReportCardsSinglePDF(
+        { ...activeExamInfo, examName: currentExamConfig.name, examCode: selectedExam },
+        targetResults,
+        fileName,
+        templateOverride === undefined ? activeCustomTemplateForSelectedExam : templateOverride,
+        { allExamMarks: examMarksStore, examConfigs }
+      );
+      recordClientAuditEvent(
+        'export.pdf',
+        `Exported Batch Report Cards PDF (${targetResults.length} students, ${selectedExam})`,
+        selectedExam
+      );
+      showToast(doneMsg);
+    } catch {
+      showToast('Failed to generate batch PDF. Please try again.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const marksRowActionsRef = useRef<MarksRowActions>(null!);
+  marksRowActionsRef.current = {
+    cellInputRefs,
+    consolidatedCellRefs,
+    replaceOnNextKeyRef,
+    isSelectingRef,
+    isShiftSelectingRef,
+    selectRow: (studentId, rowIdx, defaultColKey) => {
+      setSelectedStudentId(studentId);
+      if (rowIdx !== undefined && defaultColKey) {
+        setFocusedCell((prev) => ({
+          rowIdx,
+          colKey: prev?.colKey || defaultColKey,
+        }));
+      }
+    },
+    openReportCard: (studentId) => {
+      if (isSpecialistTeacher) return;
+      setSelectedStudentId(studentId);
+      setActiveTab('reportcards', { studentId });
+    },
+    openEditStudent: (student) => {
+      setSelectedStudentId(student.id);
+      setEditingStudent(student);
+    },
+    openInternalModal: (student, subjectName) => {
+      setInternalModalData({ student, subjectName });
+    },
+    onRowContextMenu: (e, student) => handleRowContextMenu(e, student),
+    onCellFocus: (rowIdx, colIdx, colKey, studentId, isInsideActiveRange) => {
+      replaceOnNextKeyRef.current = true;
+      setIsCellEditing(false);
+      setFocusedCell({ rowIdx, colKey });
+      setSelectedStudentId(studentId);
+      if (
+        !isSelectingRef.current &&
+        !isSelecting &&
+        !isShiftSelectingRef.current &&
+        !isInsideActiveRange
+      ) {
+        setSelectedRange({
+          start: { rowIdx, colIdx },
+          end: { rowIdx, colIdx },
+        });
+      }
+      isShiftSelectingRef.current = false;
+    },
+    onCellMouseDown: (e, rowIdx, colIdx, colKey, studentId, isInsideActiveRange, focusInputKey) => {
+      if (e.button !== 0) return;
+      replaceOnNextKeyRef.current = true;
+      setIsCellEditing(false);
+      if (e.shiftKey) {
+        isShiftSelectingRef.current = true;
+        setSelectedRange((prev) => {
+          const start = prev ? prev.start : { rowIdx, colIdx };
+          return { start, end: { rowIdx, colIdx } };
+        });
+      } else {
+        if (!isInsideActiveRange) {
+          isSelectingRef.current = true;
+          setIsSelecting(true);
+          setSelectedRange({
+            start: { rowIdx, colIdx },
+            end: { rowIdx, colIdx },
+          });
+          setFocusedCell({ rowIdx, colKey });
+          setSelectedStudentId(studentId);
+        } else if (focusInputKey) {
+          setFocusedCell({ rowIdx, colKey });
+          setSelectedStudentId(studentId);
+        }
+      }
+      if (focusInputKey) {
+        const targetInput = cellInputRefs.current[focusInputKey];
+        if (targetInput) {
+          targetInput.focus();
+        }
+      }
+    },
+    onCellMouseEnter: (rowIdx, colIdx) => {
+      if (isSelectingRef.current || isSelecting) {
+        setSelectedRange((prev) =>
+          prev
+            ? { start: prev.start, end: { rowIdx, colIdx } }
+            : { start: { rowIdx, colIdx }, end: { rowIdx, colIdx } }
+        );
+      }
+    },
+    onCellMouseUp: () => {
+      isSelectingRef.current = false;
+      setIsSelecting(false);
+    },
+    onCellDoubleClickStartEdit: () => {
+      replaceOnNextKeyRef.current = false;
+      setIsCellEditing(true);
+    },
+    onBlurFlush: () => {
+      flushBufferedMarkDeltas();
+    },
+    onMarkChange: (studentId, subjectName, nextVal, targetExamId) => {
+      handleMarkChange(studentId, subjectName, nextVal, true, targetExamId);
+    },
+    onInternalCellChange: (studentId, subjectName, fieldKey, nextVal, recordUndo, targetExamId) => {
+      handleInternalCellChange(studentId, subjectName, fieldKey, nextVal, recordUndo ?? true, targetExamId);
+    },
+    onSummaryKeyDown: (e, rowIdx, colKey, studentId, isLocked) => {
+      handleCellKeyDown(e, rowIdx, colKey, studentId, isLocked);
+    },
+    onInternalKeyDown: (e, rowIdx, colField, studentId, isLocked) => {
+      handleInternalKeyDown(e, rowIdx, colField, internalFieldKeys, studentId, isLocked);
+    },
+    onPaste: (e, rowIdx, colKey) => {
+      handlePaste(e, rowIdx, colKey);
+    },
+    onConsolidatedFocus: (studentId, el) => {
+      setSelectedStudentId(studentId);
+      ensureCellVisible(el);
+    },
+    onConsolidatedKeyDown: (e, rowIdx, flatColIdx, isCellLocked) => {
+      const totalColsCount = consolidatedMarksStructure.editableCols.length;
+      const focusConsolidated = (r: number, c: number) => {
+        flushBufferedMarkDeltas();
+        const tryFocus = () => {
+          const targetInput = consolidatedCellRefs.current[`${r}-${c}`];
+          if (targetInput) {
+            targetInput.focus({ preventScroll: true });
+            targetInput.select();
+            ensureCellVisible(targetInput);
+            if (paginatedStudents[r]) {
+              setSelectedStudentId(paginatedStudents[r].id);
+            }
+            return true;
+          }
+          return false;
+        };
+        if (!tryFocus() && marksVirtualizer.isVirtualized) {
+          marksVirtualizer.scrollToIndex(r);
+          window.requestAnimationFrame(() => {
+            tryFocus();
+          });
+        }
+      };
+
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const nextRow =
+          e.key === 'Enter' && e.shiftKey
+            ? Math.max(0, rowIdx - 1)
+            : Math.min(paginatedStudents.length - 1, rowIdx + 1);
+        focusConsolidated(nextRow, flatColIdx);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        focusConsolidated(Math.max(0, rowIdx - 1), flatColIdx);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (flatColIdx > 0) {
+            focusConsolidated(rowIdx, flatColIdx - 1);
+          } else if (rowIdx > 0 && totalColsCount > 0) {
+            focusConsolidated(rowIdx - 1, totalColsCount - 1);
+          }
+        } else {
+          if (flatColIdx < totalColsCount - 1) {
+            focusConsolidated(rowIdx, flatColIdx + 1);
+          } else if (rowIdx < paginatedStudents.length - 1) {
+            focusConsolidated(rowIdx + 1, 0);
+          }
+        }
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        const cursorAtEnd =
+          e.currentTarget.selectionStart === e.currentTarget.value.length &&
+          e.currentTarget.selectionEnd === e.currentTarget.value.length;
+        if (cursorAtEnd && flatColIdx < totalColsCount - 1) {
+          e.preventDefault();
+          focusConsolidated(rowIdx, flatColIdx + 1);
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        const cursorAtStart =
+          e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0;
+        if (cursorAtStart && flatColIdx > 0) {
+          e.preventDefault();
+          focusConsolidated(rowIdx, flatColIdx - 1);
+        }
+        return;
+      }
+      if (
+        isCellLocked &&
+        ((e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ||
+          e.key === 'Backspace' ||
+          e.key === 'Delete')
+      ) {
+        e.preventDefault();
+        return;
+      }
+    },
+    onConsolidatedPaste: (e, rowIdx, flatColIdx, isCellLocked) => {
+      if (!isCurrentExamEditable) {
+        e.preventDefault();
+        showToast(
+          `Locked exam (${selectedExam}): Teachers can only paste marks into the Live Exam (${liveExamId}).`
+        );
+        return;
+      }
+      const clip = e.clipboardData.getData('text');
+      if (!clip || (!clip.includes('\t') && !clip.includes('\n'))) {
+        if (isCellLocked) {
+          e.preventDefault();
+          showToast('View-only cell: you can only edit your mapped subject.');
+        }
+        return;
+      }
+      e.preventDefault();
+      const rowsData = clip.split(/\r?\n/).filter((r) => r.length > 0);
+      const editableCols = consolidatedMarksStructure.editableCols;
+      const currentRoster = studentsRef.current;
+      const updatedRoster = [...currentRoster];
+      let pastedCellCount = 0;
+      let blockedCellCount = 0;
+      const deltas: MarkDeltaItem[] = [];
+      rowsData.forEach((rowStr, rOff) => {
+        const targetStu = paginatedStudents[rowIdx + rOff];
+        if (!targetStu) return;
+        const stIdx = updatedRoster.findIndex((s) => s.id === targetStu.id);
+        if (stIdx === -1) return;
+        const nextStu = {
+          ...updatedRoster[stIdx],
+          marks: { ...updatedRoster[stIdx].marks },
+          breakdowns: { ...(updatedRoster[stIdx].breakdowns || {}) },
+        };
+        const cells = rowStr.split('\t');
+        let rowModified = false;
+        const touchedMultiSubjects = new Set<string>();
+        cells.forEach((cellVal, cOff) => {
+          const colDef = editableCols[flatColIdx + cOff];
+          if (!colDef) return;
+          if (!canUserEditSubjectInClass(nextStu.section, colDef.subjectName, userRole, teacherProfile)) {
+            blockedCellCount++;
+            return;
+          }
+          const trimmed = cellVal.trim();
+          let parsedVal: number | 'AB' | null = null;
+          if (trimmed.toUpperCase() === 'AB' || trimmed.toUpperCase() === 'A') {
+            parsedVal = 'AB';
+          } else if (trimmed !== '') {
+            const num = parseFloat(trimmed);
+            if (!isNaN(num)) {
+              parsedVal = Math.min(colDef.maxMarks, Math.max(0, Math.round(num * 100) / 100));
+            }
+          }
+          if (colDef.isMulti) {
+            const prevBd =
+              nextStu.breakdowns[colDef.subjectName] ||
+              generateDefaultBreakdown(
+                nextStu.marks[colDef.subjectName],
+                colDef.subjectName,
+                nextStu.section
+              );
+            const nextBd: SubjectBreakdown = {
+              ...prevBd,
+              [colDef.compKey]: parsedVal,
+            };
+            const subCfg = getEffectiveExamConfigForClass(
+              baseExamConfig,
+              nextStu.section,
+              classes
+            ).subjects.find((sub) => sub.name === colDef.subjectName);
+            const computedTotal = computeSubjectTotalFromBreakdown(
+              colDef.subjectName,
+              nextStu.section,
+              nextBd,
+              subCfg?.components
+            );
+            nextStu.marks[colDef.subjectName] = computedTotal;
+            const hasAnyBd = Object.values(nextBd).some(
+              (v) => v !== null && v !== undefined && v !== ('' as unknown)
+            );
+            if (computedTotal === null && !hasAnyBd) {
+              delete nextStu.breakdowns[colDef.subjectName];
+            } else {
+              nextStu.breakdowns[colDef.subjectName] = nextBd;
+            }
+            touchedMultiSubjects.add(colDef.subjectName);
+          } else {
+            nextStu.marks[colDef.subjectName] = parsedVal;
+            const subCfg = getEffectiveExamConfigForClass(
+              baseExamConfig,
+              nextStu.section,
+              classes
+            ).subjects.find((sub) => sub.name === colDef.subjectName);
+            const syncedBd = syncBreakdownWithTotal(
+              parsedVal,
+              colDef.subjectName,
+              nextStu.section,
+              subCfg?.components,
+              nextStu.breakdowns[colDef.subjectName]
+            );
+            if (syncedBd) {
+              nextStu.breakdowns[colDef.subjectName] = syncedBd;
+            } else {
+              delete nextStu.breakdowns[colDef.subjectName];
+            }
+            deltas.push({
+              kind: 'subject_mark',
+              studentId: nextStu.id,
+              examId: selectedExam,
+              subject: colDef.subjectName,
+              value: parsedVal,
+              breakdown: syncedBd,
+            });
+          }
+          rowModified = true;
+          pastedCellCount++;
+        });
+        touchedMultiSubjects.forEach((subName) => {
+          deltas.push({
+            kind: 'internal_breakdown',
+            studentId: nextStu.id,
+            examId: selectedExam,
+            subject: subName,
+            breakdown: nextStu.breakdowns[subName] || {},
+            total: nextStu.marks[subName] ?? null,
+          });
+        });
+        if (rowModified) {
+          updatedRoster[stIdx] = nextStu;
+        }
+      });
+      if (pastedCellCount === 0) {
+        if (blockedCellCount > 0) {
+          showToast('View-only cells cannot be edited.');
+        }
+        return;
+      }
+      pushUndoSnapshot(currentRoster);
+      studentsRef.current = updatedRoster;
+      setStudents(updatedRoster);
+      syncStoresForExam(selectedExam, updatedRoster);
+      if (deltas.length > 0) {
+        sendInstantMarkDeltas(deltas, updatedRoster);
+      }
+      triggerAutoSync(updatedRoster);
+      showToast(
+        blockedCellCount > 0
+          ? `Pasted ${pastedCellCount} editable cell${pastedCellCount > 1 ? 's' : ''} (${blockedCellCount} view-only cell${blockedCellCount > 1 ? 's' : ''} skipped)`
+          : `Pasted ${rowsData.length} row${rowsData.length > 1 ? 's' : ''} of marks`
+      );
+    },
+  };
+
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 font-sans flex flex-col">
-      {/* Toast Notification */}
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900 font-sans flex flex-col">
+      {/* Toast Notification — lifted cleanly above mobile bottom navigation */}
       {quickToast && (
-        <div className="fixed bottom-4 inset-x-3 sm:inset-x-auto sm:bottom-6 sm:right-6 z-50 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-lg shadow-xl flex items-center gap-2 border border-slate-800 animate-in fade-in duration-200">
+        <div className="fixed bottom-[74px] md:bottom-6 inset-x-3 sm:inset-x-auto sm:right-6 z-[80] bg-slate-900/95 backdrop-blur-md text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-[0_10px_30px_rgba(15,23,42,0.22)] flex items-center gap-2 border border-white/10 animate-in fade-in duration-200">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="truncate">{quickToast}</span>
         </div>
       )}
 
-      {/* TOP BAR: Clean, Minimal Brand & Segmented Navigation */}
-      <header className="bg-white/95 backdrop-blur-xs border-b border-slate-200/80 sticky top-0 z-50 px-3 sm:px-8 py-2 sm:py-2.5">
-        <div className="max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-y-2 gap-x-2 sm:gap-4">
-          {/* Brand Wordmark with Logo */}
-          <div className="order-1 flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial">
+      {/* TOP BAR: Single-row crisp header (responsive wordmark: full on mobile/xl, compact SVA on md-lg tablet so it never crushes) */}
+      <header className="bg-white/95 backdrop-blur-xs border-b border-slate-200/75 sticky top-0 z-40 h-12 md:h-14 px-3.5 md:px-5 lg:px-6 flex items-center no-print">
+        <div className="max-w-[1440px] mx-auto w-full flex items-center justify-between gap-2 lg:gap-3">
+          {/* Zone 1: Brand Wordmark */}
+          <div className="flex items-center gap-2 min-w-0 shrink-0">
             <Image
               src={SCHOOL_LOGO_SRC}
               alt="Saraswati Vidya Academy Crest"
-              width={32}
-              height={32}
-              className="w-6 h-6 sm:w-8 sm:h-8 object-contain shrink-0"
+              width={28}
+              height={28}
+              referrerPolicy="no-referrer"
+              className="w-7 h-7 object-contain shrink-0"
               priority
             />
-            <span className="text-xs sm:text-base font-semibold text-slate-900 tracking-tight truncate">
+            <span className="inline md:hidden xl:inline text-[14px] xl:text-[15px] font-bold text-slate-900 tracking-[-0.02em] whitespace-nowrap">
               Saraswati Vidya Academy
+            </span>
+            <span className="hidden md:inline xl:hidden text-[14px] font-bold text-slate-900 tracking-[-0.02em] whitespace-nowrap">
+              SVA
             </span>
           </div>
 
-          {/* Navigation Links (Minimal Segmented Tabs) */}
-          <div className="order-3 sm:order-2 w-full sm:w-auto sm:ml-auto overflow-x-auto no-scrollbar">
-            <nav
-              className={`grid ${
-                userRole === 'admin' || canAccessClassTab ? 'grid-cols-5' : 'grid-cols-4'
-              } sm:flex items-center gap-0.5 bg-slate-100/80 p-0.5 rounded-lg border border-slate-200/60 text-[11px] sm:text-xs font-medium w-full sm:w-max`}
-            >
-              <button
-                onClick={() => setActiveTab('spreadsheet')}
-                aria-label="Marks Entry"
-                className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                  effectiveActiveTab === 'spreadsheet'
-                    ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                }`}
+          {/* Zone 2: Desktop Centered Workspace Switcher (Dedicated Page Routes) */}
+          <nav
+            aria-label="Primary workspace navigation"
+            className="hidden md:flex items-center gap-0.5 bg-slate-100/90 p-1 rounded-xl border border-slate-200/70 text-xs font-medium overflow-x-auto no-scrollbar max-w-full"
+          >
+            {isSpecialistTeacher ? (
+              <Link
+                href="/remarks"
+                onClick={flushBufferedMarkDeltas}
+                aria-label="Page 3 Remarks"
+                aria-current="page"
+                className="px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)] focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="sm:hidden">Marks</span>
-                <span className="hidden sm:inline">Marks Entry</span>
-              </button>
-              {canAccessClassTab && (
-                <button
-                  onClick={() => setActiveTab('class')}
-                  aria-label="Class"
-                  className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                    effectiveActiveTab === 'class'
-                      ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                <MessageSquareText className="w-3.5 h-3.5 shrink-0 text-blue-600" />
+                <span>Page 3 Remarks</span>
+              </Link>
+            ) : (
+              <>
+                <Link
+                  href="/"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-label="Marks Entry"
+                  aria-current={effectiveActiveTab === 'spreadsheet' ? 'page' : undefined}
+                  className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                    effectiveActiveTab === 'spreadsheet'
+                      ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                   }`}
                 >
-                  <Users className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                  <span>Class</span>
-                </button>
-              )}
-              <button
-                onClick={() => setActiveTab('remarks')}
-                aria-label="Remarks Entry"
-                className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                  effectiveActiveTab === 'remarks'
-                    ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                }`}
-              >
-                <MessageSquareText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="sm:hidden">Remarks</span>
-                <span className="hidden sm:inline">Remarks Entry</span>
-              </button>
-              <button
-                onClick={() => setActiveTab('reportcards')}
-                aria-label="Report Cards"
-                className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                  effectiveActiveTab === 'reportcards'
-                    ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="sm:hidden">Reports</span>
-                <span className="hidden sm:inline">Report Cards</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('export')}
-                aria-label="Export Marks"
-                className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                  effectiveActiveTab === 'export'
-                    ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                }`}
-              >
-                <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="sm:hidden">Export</span>
-                <span className="hidden sm:inline">Export Marks</span>
-              </button>
-
-              {userRole === 'admin' && (
-                <button
-                  onClick={() => setActiveTab('admin')}
-                  aria-label="Settings"
-                  className={`px-1.5 sm:px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
-                    effectiveActiveTab === 'admin'
-                      ? 'bg-white text-slate-900 font-semibold shadow-2xs border border-slate-200/80'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                  <FileSpreadsheet
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      effectiveActiveTab === 'spreadsheet' ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Marks Entry</span>
+                </Link>
+                {canAccessClassTab && (
+                  <Link
+                    href="/class"
+                    onClick={flushBufferedMarkDeltas}
+                    aria-label="Class"
+                    aria-current={effectiveActiveTab === 'class' ? 'page' : undefined}
+                    className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                      effectiveActiveTab === 'class'
+                        ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                    }`}
+                  >
+                    <Users
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        effectiveActiveTab === 'class' ? 'text-blue-600' : 'text-slate-400'
+                      }`}
+                    />
+                    <span>Class</span>
+                  </Link>
+                )}
+                <Link
+                  href="/remarks"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-label="Remarks Entry"
+                  aria-current={effectiveActiveTab === 'remarks' ? 'page' : undefined}
+                  className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                    effectiveActiveTab === 'remarks'
+                      ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                   }`}
                 >
-                  <Settings className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                  <span>Settings</span>
-                </button>
-              )}
-            </nav>
-          </div>
+                  <MessageSquareText
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      effectiveActiveTab === 'remarks' ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Remarks</span>
+                </Link>
+                <Link
+                  href="/analytics"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-label="Class Analytics"
+                  aria-current={effectiveActiveTab === 'analytics' ? 'page' : undefined}
+                  className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                    effectiveActiveTab === 'analytics'
+                      ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  <BarChart3
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      effectiveActiveTab === 'analytics' ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Analytics</span>
+                </Link>
+                <Link
+                  href="/report-cards"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-label="Report Cards"
+                  aria-current={effectiveActiveTab === 'reportcards' ? 'page' : undefined}
+                  className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                    effectiveActiveTab === 'reportcards'
+                      ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  <FileText
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      effectiveActiveTab === 'reportcards' ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Report Cards</span>
+                </Link>
+                <Link
+                  href="/export"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-label="Export Marks"
+                  aria-current={effectiveActiveTab === 'export' ? 'page' : undefined}
+                  className={`px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                    effectiveActiveTab === 'export'
+                      ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  <Download
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      effectiveActiveTab === 'export' ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Export</span>
+                </Link>
+                {userRole === 'admin' && (
+                  <>
+                    <Link
+                      href={`/designer?exam=${encodeURIComponent(selectedExam)}`}
+                      prefetch={false}
+                      onClick={flushBufferedMarkDeltas}
+                      aria-label="Report Card Designer"
+                      className="px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1"
+                    >
+                      <Paintbrush className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                      <span>Designer</span>
+                    </Link>
+                    <Link
+                      href="/settings"
+                      prefetch={false}
+                      onClick={flushBufferedMarkDeltas}
+                      aria-label="Settings"
+                      className="px-2 lg:px-3 py-1.5 rounded-lg transition-[color,background-color,box-shadow,transform] duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 flex items-center gap-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1"
+                    >
+                      <Settings className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                      <span>Settings</span>
+                    </Link>
+                  </>
+                )}
+              </>
+            )}
+          </nav>
 
+          {/* Zone 3: User Identity, PWA Install & Sign Out */}
           {onLogout && (
-            <div className="order-2 sm:order-3 flex items-center gap-2 sm:gap-3 shrink-0 sm:border-l sm:border-slate-200/80 sm:pl-3.5">
+            <div className="flex items-center gap-2 md:gap-2.5 shrink-0">
+              <PWAInstallButton />
               <span
                 data-testid="header-user-badge"
                 title={
                   userRole === 'admin'
                     ? 'Signed in as Admin'
+                    : isSpecialistTeacher
+                    ? `${teacherProfile?.name || username || 'Specialist'} · ${
+                        teacherProfile?.assignedSubject || 'Page 3 Co-Scholastic'
+                      }`
                     : `${teacherProfile?.name || username || 'Teacher'}${
                         teacherProfile?.assignedSubject
                           ? ` · ${teacherProfile.assignedSubject}`
                           : ''
                       }`
                 }
-                className="text-xs font-medium text-slate-500 truncate max-w-[100px] sm:max-w-[180px] select-none"
+                className="inline md:hidden lg:inline text-xs font-medium text-slate-500 truncate max-w-[100px] sm:max-w-[180px] select-none"
               >
                 {userRole === 'admin'
                   ? 'Admin'
+                  : isSpecialistTeacher
+                  ? `${teacherProfile?.name || username || 'Specialist'} · ${
+                      teacherProfile?.assignedSubject || 'Page 3 Specialist'
+                    }`
                   : `${teacherProfile?.name || username || 'Teacher'}${
                       teacherProfile?.assignedSubject
                         ? ` · ${teacherProfile.assignedSubject}`
@@ -5497,11 +8396,12 @@ export default function SchoolErpPage({
                   } catch {}
                   onLogout();
                 }}
+                aria-label="Sign Out"
                 title="Sign out and switch account"
-                className="px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200/80 transition-colors flex items-center gap-1 sm:gap-1.5 cursor-pointer shrink-0"
+                className="h-9 md:h-8 px-2.5 rounded-xl text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/85 transition-colors flex items-center justify-center gap-1.5 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1"
               >
                 <LogOut className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span>Sign Out</span>
+                <span className="hidden lg:inline">Sign Out</span>
               </button>
             </div>
           )}
@@ -5509,13 +8409,13 @@ export default function SchoolErpPage({
       </header>
 
       {/* MAIN VIEWPORT */}
-      <main className="max-w-[1440px] mx-auto w-full min-w-0 px-3 sm:px-8 py-3 sm:py-5 flex-1 flex flex-col">
+      <main className="max-w-[1440px] mx-auto w-full min-w-0 px-3 sm:px-6 md:px-8 pt-3.5 sm:pt-5 pb-24 md:pb-8 flex-1 flex flex-col">
         {!isStorageReady ? (
           <div
             data-testid="erp-hydrating-loader"
             className="flex-1 flex flex-col items-center justify-center py-20 px-4 text-center"
           >
-            <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs px-6 py-8 max-w-sm w-full flex flex-col items-center gap-3">
+            <div className="bg-white border border-slate-200/85 rounded-2xl shadow-[0_2px_12px_rgba(15,23,42,0.04)] px-6 py-8 max-w-sm w-full flex flex-col items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center">
                 <RefreshCw className="w-5 h-5 text-slate-700 animate-spin" />
               </div>
@@ -5531,1856 +8431,125 @@ export default function SchoolErpPage({
           </div>
         ) : (
           <>
+        <ExamSafetyBanners
+          isOffline={isOffline}
+          unsavedChangesCount={unsavedChangesCount}
+          queuedDeltas={queuedOfflineDeltas}
+          studentLookup={
+            queuedOfflineDeltas.length > 0
+              ? new Map(
+                  students.map((s) => [
+                    s.id,
+                    { name: s.name, rollNo: s.rollNo, section: s.section },
+                  ])
+                )
+              : undefined
+          }
+          isRetryingSaves={isRetryingSaves}
+          onRetrySaves={() => {
+            void retryPendingSaves(false);
+          }}
+          onDiscardQueuedDeltas={handleDiscardQueuedDeltas}
+          showDailyBackupReminder={userRole === 'admin' && showBackupReminder}
+          lastBackupDate={lastBackupDate}
+          isDownloadingFullBackup={isDownloadingFullBackup}
+          isDownloadingExcelBackup={isDownloadingExcelBackup}
+          onDownloadFullBackup={() => {
+            void handleQuickFullBackupDownload();
+          }}
+          onDownloadExcelBackup={() => {
+            void handleQuickExcelBackupDownload();
+          }}
+          onDismissBackupReminder={handleDismissBackupReminder}
+        />
         {/* ========================================================
-            VIEW 1: MARKS SPREADSHEET (Apple Numbers / Linear Style)
+            VIEW 1: MARKS SPREADSHEET (Canva / Figma Studio Grid)
            ======================================================== */}
         {effectiveActiveTab === 'spreadsheet' && (
-          <div className="flex-1 flex flex-col gap-3 sm:gap-4">
-            {/* Page Header Strip */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
-              <div>
-                <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900">
-                  Student Marks
-                </h1>
-                <p className="text-xs text-slate-500 mt-0.5 font-normal">
-                  Pick a class, exam, and subject to enter or update marks. Press Enter to move down to the next student, or type &quot;AB&quot; if a student was absent.
-                </p>
-              </div>
-
-              {/* Action Toolbar */}
-              <div className="flex items-center flex-wrap gap-2">
-                {userRole === 'teacher' && isClassTeacherOfSelectedClass && (
-                  <span
-                    data-testid="class-teacher-view-only-badge"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg"
-                  >
-                    <span>
-                      {editableSubjectsInSelectedClass.length === 0
-                        ? `Class Teacher (${getClassGradeLabel(selectedClass)}) · View Only`
-                        : `Class Teacher (${getClassGradeLabel(selectedClass)}) · Only ${editableSubjectsInSelectedClass
-                            .map((s) => s.name)
-                            .join(', ')} Editable`}
-                    </span>
-                  </span>
-                )}
-                {(userRole === 'admin' || editableSubjectsInSelectedClass.length > 0) && (
-                  <button
-                    onClick={() => {
-                      setUploadError(null);
-                      setIsUploadModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/80 rounded-lg hover:bg-slate-50 hover:text-slate-900 shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Import Marks</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Class, Exam & Subject Unified Control Bar */}
-            <div className="bg-white border border-slate-200/80 rounded-xl p-2.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-2.5 relative z-30">
-              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5 w-full lg:w-auto">
-                {/* 1. Class Dropdown */}
-                <div className="min-w-0">
-                  <CustomSelect
-                    id="class-select"
-                    fullWidth
-                    icon={<Layers className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Class:"
-                    value={selectedClass}
-                    onChange={(val) => {
-                      if (!isStorageReadyRef.current) {
-                        userPickedClassBeforeReadyRef.current = val;
-                      }
-                      setSelectedClass(val);
-                      setExportClass(val);
-                      setCurrentPage(1);
-                      if (
-                        userRole === 'teacher' &&
-                        val !== 'all' &&
-                        getTeacherVisibleSubjectsForExamAndSection(selectedExam, val).length === 0
-                      ) {
-                        const fallbackExam = visibleExamConfigs.find(
-                          (ex) => getTeacherVisibleSubjectsForExamAndSection(ex.id, val).length > 0
-                        );
-                        if (fallbackExam && fallbackExam.id !== selectedExam) {
-                          handleExamChange(fallbackExam.id);
-                          return;
-                        }
-                      }
-                      if (isPtExam(selectedExam) && !hasCsInPtExam(val)) {
-                        if (
-                          selectedSubject.toLowerCase() === 'computer science' ||
-                          selectedSubject.toLowerCase() === 'cs'
-                        ) {
-                          setSelectedSubject('all');
-                        }
-                      }
-                    }}
-                    options={[
-                      ...(userRole === 'admin'
-                        ? [{ value: 'all', label: `All Classes (${students.length})` }]
-                        : []),
-                      ...visibleClassSections.map((cls) => ({
-                        value: cls,
-                        label: `${getClassGradeLabel(cls)} (${classCounts[cls] || 0})`,
-                      })),
-                    ]}
-                  />
-                </div>
-
-                {/* 2. Exam Dropdown */}
-                <div className="min-w-0">
-                  <CustomSelect
-                    id="exam-select"
-                    fullWidth
-                    icon={<BookOpen className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Exam:"
-                    value={selectedExam}
-                    onChange={(val) => handleExamChange(val)}
-                    options={visibleExamConfigs.map((ex) => ({
-                      value: ex.id,
-                      label: ex.code || ex.id,
-                    }))}
-                  />
-                </div>
-
-                {/* 3. Subject Dropdown */}
-                <div className="col-span-2 sm:col-span-1 min-w-0">
-                  <CustomSelect
-                    id="subject-filter-select"
-                    fullWidth
-                    icon={<Award className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Subject:"
-                    value={selectedSubject}
-                    onChange={(val) => {
-                      setSelectedSubject(val);
-                      setSelectedRange(null);
-                      setIsSelecting(false);
-                      if (val !== 'all' && val !== 'consolidated') {
-                        setInternalActiveSubject(val);
-                      }
-                    }}
-                    options={[
-                      ...(userRole === 'admin' ||
-                      isClassTeacherOfSelectedClass ||
-                      activeSubjects.length > 1
-                        ? [
-                            { value: 'all', label: `All Subjects (${activeSubjects.length})` },
-                            { value: 'consolidated', label: 'Consolidated Sheet' },
-                          ]
-                        : []),
-                      ...activeSubjects.map((sub) => ({
-                        value: sub.name,
-                        label: sub.name,
-                      })),
-                    ]}
-                  />
-                </div>
-              </div>
-
-              {/* 4. Search Input */}
-              <div className="relative w-full sm:w-64 lg:ml-auto">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search name or roll no..."
-                  className="w-full pl-8 pr-7 py-2 sm:py-1.5 text-xs bg-slate-50/60 border border-slate-200/80 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20 transition-all"
-                />
-                {searchQuery && (
-                  <button
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Main Spreadsheet Card */}
-            <div className="bg-white border border-slate-200/80 rounded-xl shadow-2xs flex flex-col overflow-hidden relative isolate z-10">
-
-              {/* The Spreadsheet Grid */}
-              <div
-                ref={marksScrollContainerRef}
-                className="overflow-x-auto excel-grid-container relative w-full"
-              >
-                {selectedSubject !== 'all' && selectedSubject !== 'consolidated' && internalFields.length > 1 ? (
-                  /* =====================================================================
-                     SUBJECT INTERNAL + PAPER MARKS ENTRY TABLE (When a Subject is selected)
-                     - Dynamically reflects any Internal + Main Exam components configured by Admin
-                     ===================================================================== */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, marksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                        {/* Frozen Roll Header */}
-                        <th
-                          onClick={() => toggleSort('rollNo')}
-                          className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Roll</div>
-                        </th>
-
-                        {/* Frozen Student Name Header */}
-                        <th
-                          onClick={() => toggleSort('name')}
-                          className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Student Name</div>
-                        </th>
-
-                        {/* Dynamic Internal & Paper Columns */}
-                        {internalFields.map((field) => (
-                          <th
-                            key={field.key}
-                            className={`py-2 px-2 text-center ${field.colWidth} bg-slate-50 border-b border-l border-slate-200 text-slate-700`}
-                          >
-                            <div className="font-bold text-slate-800">{field.label}</div>
-                            <div className="text-[10px] font-normal text-slate-400 mt-0.5">
-                              {field.subLabel}
-                            </div>
-                          </th>
-                        ))}
-
-                        {/* TOTAL (Locked) */}
-                        <th
-                          onClick={() => toggleSort(selectedSubject)}
-                          className="py-2 px-2 text-center w-[90px] min-w-[90px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors"
-                          title={`Total (${activeSubConfig?.maxMarks ?? 100} Marks) • Locked and auto-calculated from breakdown components`}
-                        >
-                          <div className="text-center font-bold text-slate-800">Total</div>
-                          <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">
-                            {activeSubConfig?.maxMarks ?? 100}
-                          </div>
-                        </th>
-
-                        {/* GRADE */}
-                        <th className="py-2 px-2 text-center w-[75px] min-w-[75px] bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">Grade</div>
-                        </th>
-                      </tr>
-                    </thead>
-
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={internalFields.length + 4}
-                            className="py-12 text-center text-slate-400 text-sm border-b border-slate-100"
-                          >
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const isRowActive = focusedCell?.rowIdx === rowIdx || isSelectedForReport;
-                          const bd =
-                            student.breakdowns?.[selectedSubject] ||
-                            generateDefaultBreakdown(
-                              student.marks[selectedSubject],
-                              selectedSubject,
-                              student.section
-                            );
-                          const liveTotalFromBd = computeSubjectTotalFromBreakdown(
-                            selectedSubject,
-                            student.section,
-                            bd,
-                            activeSubConfig?.components
-                          );
-                          const totalMark =
-                            liveTotalFromBd !== null
-                              ? liveTotalFromBd
-                              : student.marks[selectedSubject];
-                          const numTotal = typeof totalMark === 'number' ? totalMark : 0;
-                          const subMaxMarks = activeSubConfig?.maxMarks ?? 100;
-                          const subPassMarks = activeSubConfig?.passMarks ?? 33;
-                          const subPct = subMaxMarks > 0 ? (numTotal / subMaxMarks) * 100 : 0;
-                          const subGrade =
-                            totalMark === 'AB'
-                              ? 'E'
-                              : totalMark !== null && totalMark !== undefined
-                              ? computeGrade(subPct)
-                              : '-';
-                          const isFailed =
-                            totalMark !== null &&
-                            totalMark !== undefined &&
-                            (totalMark === 'AB' || numTotal < subPassMarks);
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => setSelectedStudentId(student.id)}
-                              onContextMenu={(e) => handleRowContextMenu(e, student)}
-                              className={`group/row transition-colors cursor-pointer h-10 min-h-10 max-h-10 ${
-                                isRowActive
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              {/* Frozen Roll Number */}
-                              <td
-                                className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 transition-colors select-none cursor-default ${
-                                  isRowActive
-                                    ? 'bg-blue-100 font-bold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                {student.rollNo}
-                              </td>
-
-                              {/* Frozen Student Name */}
-                              <td
-                                className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 transition-colors ${
-                                  isRowActive
-                                    ? 'bg-blue-100 font-semibold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-1.5 w-full group/name">
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSelectedStudentId(student.id);
-                                      setActiveTab('reportcards');
-                                    }}
-                                    title="View official report card"
-                                    className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate flex-1"
-                                  >
-                                    <span className="truncate">{student.name}</span>
-                                    <ChevronRight className="w-3 h-3 text-slate-400 opacity-0 group-hover/name:opacity-100 transition-opacity shrink-0" />
-                                  </button>
-                                  {userRole === 'admin' && (
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSelectedStudentId(student.id);
-                                        setEditingStudent(student);
-                                      }}
-                                      title={`Edit details for ${student.name}`}
-                                      className="opacity-0 group-hover/name:opacity-100 p-1 text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-all shrink-0"
-                                    >
-                                      <Edit2 className="w-3 h-3" />
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-
-                              {/* Editable Internal & Paper Marks Cells */}
-                              {internalFields.map((field, fieldIdx) => {
-                                let rawVal = bd[field.key];
-                                if (field.key === 'internalMarks' && rawVal === undefined) {
-                                  const pp = typeof bd.penPaper === 'number' ? bd.penPaper : 0;
-                                  const ma =
-                                    typeof bd.multipleAssessment === 'number'
-                                      ? bd.multipleAssessment
-                                      : 0;
-                                  const se =
-                                    typeof bd.subjectEnrichment === 'number'
-                                      ? bd.subjectEnrichment
-                                      : 0;
-                                  const pf = typeof bd.portfolio === 'number' ? bd.portfolio : 0;
-                                  if (
-                                    bd.penPaper !== undefined ||
-                                    bd.multipleAssessment !== undefined ||
-                                    bd.subjectEnrichment !== undefined ||
-                                    bd.portfolio !== undefined
-                                  ) {
-                                    rawVal = pp + ma + se + pf;
-                                  }
-                                }
-                                const displayVal =
-                                  rawVal === null || rawVal === undefined ? '' : String(rawVal);
-                                const cellKey = `${rowIdx}-${field.key}`;
-                                const isCellFocused =
-                                  focusedCell?.rowIdx === rowIdx &&
-                                  focusedCell?.colKey === field.key;
-
-                                const isInRange =
-                                  normalizedRange !== null &&
-                                  rowIdx >= normalizedRange.minRow &&
-                                  rowIdx <= normalizedRange.maxRow &&
-                                  fieldIdx >= normalizedRange.minCol &&
-                                  fieldIdx <= normalizedRange.maxCol;
-
-                                const isRangeTop = isInRange && rowIdx === normalizedRange.minRow;
-                                const isRangeBottom = isInRange && rowIdx === normalizedRange.maxRow;
-                                const isRangeLeft = isInRange && fieldIdx === normalizedRange.minCol;
-                                const isRangeRight = isInRange && fieldIdx === normalizedRange.maxCol;
-
-                                const rangeShadows: string[] = [];
-                                if (isInRange && normalizedRange && normalizedRange.cellCount > 1) {
-                                  if (isRangeTop) rangeShadows.push('inset 0 2px 0 0 #1d4ed8');
-                                  if (isRangeBottom) rangeShadows.push('inset 0 -2px 0 0 #1d4ed8');
-                                  if (isRangeLeft) rangeShadows.push('inset 2px 0 0 0 #1d4ed8');
-                                  if (isRangeRight) rangeShadows.push('inset -2px 0 0 0 #1d4ed8');
-                                }
-                                const compoundBoxShadow = rangeShadows.length > 0 ? rangeShadows.join(', ') : undefined;
-
-                                const isInsideActiveRange =
-                                  normalizedRange !== null &&
-                                  normalizedRange.cellCount > 1 &&
-                                  rowIdx >= normalizedRange.minRow &&
-                                  rowIdx <= normalizedRange.maxRow &&
-                                  fieldIdx >= normalizedRange.minCol &&
-                                  fieldIdx <= normalizedRange.maxCol;
-
-                                return (
-                                  <td
-                                    key={field.key}
-                                    onClick={() => {
-                                      const targetInput = cellInputRefs.current[cellKey];
-                                      if (targetInput) {
-                                        targetInput.focus();
-                                      }
-                                    }}
-                                    onDoubleClick={() => {
-                                      replaceOnNextKeyRef.current = false;
-                                      setIsCellEditing(true);
-                                    }}
-                                    onMouseDown={(e) => {
-                                      if (e.button !== 0) return;
-                                      replaceOnNextKeyRef.current = true;
-                                      setIsCellEditing(false);
-                                      if (e.shiftKey) {
-                                        isShiftSelectingRef.current = true;
-                                        setSelectedRange((prev) => {
-                                          const start = prev ? prev.start : { rowIdx, colIdx: fieldIdx };
-                                          return { start, end: { rowIdx, colIdx: fieldIdx } };
-                                        });
-                                      } else {
-                                        if (!isInsideActiveRange) {
-                                          isSelectingRef.current = true;
-                                          setIsSelecting(true);
-                                          setSelectedRange({
-                                            start: { rowIdx, colIdx: fieldIdx },
-                                            end: { rowIdx, colIdx: fieldIdx },
-                                          });
-                                        }
-                                        setFocusedCell({ rowIdx, colKey: field.key });
-                                        setSelectedStudentId(student.id);
-                                      }
-                                      const targetInput = cellInputRefs.current[cellKey];
-                                      if (targetInput) {
-                                        targetInput.focus();
-                                      }
-                                    }}
-                                    onMouseEnter={() => {
-                                      if (isSelectingRef.current || isSelecting) {
-                                        setSelectedRange((prev) =>
-                                          prev
-                                            ? { start: prev.start, end: { rowIdx, colIdx: fieldIdx } }
-                                            : { start: { rowIdx, colIdx: fieldIdx }, end: { rowIdx, colIdx: fieldIdx } }
-                                        );
-                                      }
-                                    }}
-                                    style={{ boxShadow: compoundBoxShadow }}
-                                    className={`${field.colWidth} h-10 p-0 border-b border-l border-slate-200 relative transition-colors box-border ${
-                                      isInRange && normalizedRange && normalizedRange.cellCount > 1
-                                        ? 'bg-blue-500/15'
-                                        : isCellFocused
-                                        ? 'bg-white shadow-xs'
-                                        : isRowActive
-                                        ? 'bg-blue-50/80'
-                                        : 'bg-transparent group-hover/row:bg-slate-100/70'
-                                    } ${
-                                      isCellFocused && (!normalizedRange || normalizedRange.cellCount <= 1)
-                                        ? 'ring-2 ring-inset ring-blue-600 z-10'
-                                        : ''
-                                    } cursor-cell`}
-                                  >
-                                      <input
-                                        ref={(el) => {
-                                          cellInputRefs.current[cellKey] = el;
-                                        }}
-                                        data-excel-cell="true"
-                                        type="text"
-                                        readOnly={
-                                          !canUserEditSubjectInClass(
-                                            student.section,
-                                            selectedSubject,
-                                            userRole,
-                                            teacherProfile
-                                          )
-                                        }
-                                        value={displayVal}
-                                        placeholder={`/${field.max}`}
-                                        onFocus={() => {
-                                          replaceOnNextKeyRef.current = true;
-                                          setIsCellEditing(false);
-                                          setFocusedCell({ rowIdx, colKey: field.key });
-                                          setSelectedStudentId(student.id);
-                                          if (!isSelectingRef.current && !isSelecting && !isShiftSelectingRef.current && !isInsideActiveRange) {
-                                            setSelectedRange({
-                                              start: { rowIdx, colIdx: fieldIdx },
-                                              end: { rowIdx, colIdx: fieldIdx },
-                                            });
-                                          }
-                                          isShiftSelectingRef.current = false;
-                                        }}
-                                        onMouseDown={(e) => {
-                                          if (e.button !== 0) return;
-                                          replaceOnNextKeyRef.current = true;
-                                          setIsCellEditing(false);
-                                          if (e.shiftKey) {
-                                            isShiftSelectingRef.current = true;
-                                            setSelectedRange((prev) => {
-                                              const start = prev ? prev.start : { rowIdx, colIdx: fieldIdx };
-                                              return { start, end: { rowIdx, colIdx: fieldIdx } };
-                                            });
-                                          } else if (!isInsideActiveRange) {
-                                            isSelectingRef.current = true;
-                                            setIsSelecting(true);
-                                            setSelectedRange({
-                                              start: { rowIdx, colIdx: fieldIdx },
-                                            end: { rowIdx, colIdx: fieldIdx },
-                                            });
-                                            setFocusedCell({ rowIdx, colKey: field.key });
-                                            setSelectedStudentId(student.id);
-                                          }
-                                        }}
-                                        onMouseEnter={() => {
-                                          if (isSelectingRef.current || isSelecting) {
-                                            setSelectedRange((prev) =>
-                                              prev
-                                                ? { start: prev.start, end: { rowIdx, colIdx: fieldIdx } }
-                                                : { start: { rowIdx, colIdx: fieldIdx }, end: { rowIdx, colIdx: fieldIdx } }
-                                            );
-                                          }
-                                        }}
-                                        onDoubleClick={() => {
-                                          replaceOnNextKeyRef.current = false;
-                                          setIsCellEditing(true);
-                                        }}
-                                        onMouseUp={() => {
-                                          isSelectingRef.current = false;
-                                          setIsSelecting(false);
-                                        }}
-                                        onDragStart={(e) => e.preventDefault()}
-                                        onChange={(e) =>
-                                          handleInternalCellChange(
-                                            student.id,
-                                            selectedSubject,
-                                            field.key,
-                                            e.target.value
-                                          )
-                                        }
-                                      onKeyDown={(e) =>
-                                        handleInternalKeyDown(
-                                          e,
-                                          rowIdx,
-                                          field.key,
-                                          internalFieldKeys,
-                                          student.id,
-                                          !canUserEditSubjectInClass(
-                                            student.section,
-                                            selectedSubject,
-                                            userRole,
-                                            teacherProfile
-                                          )
-                                        )
-                                      }
-                                      onPaste={(e) => {
-                                        handlePaste(e, rowIdx, field.key);
-                                      }}
-                                      className={`w-full h-10 px-1 text-center font-mono tabular-nums text-xs font-semibold bg-transparent focus:outline-none transition-none select-text cursor-cell selection:bg-transparent selection:text-slate-900 ${
-                                        isCellFocused
-                                          ? 'text-slate-950 font-semibold'
-                                          : 'text-slate-800'
-                                      }`}
-                                    />
-                                  </td>
-                                );
-                              })}
-
-                              {/* Auto-Calculated Total (Out of 100) - Locked */}
-                              <td
-                                title="100 Marks Total (Locked • Calculated from components)"
-                                className={`w-[95px] min-w-[95px] h-10 p-0 text-center font-mono tabular-nums text-xs font-extrabold border-b border-l border-slate-200 select-none cursor-default ${
-                                  isFailed
-                                    ? 'bg-rose-50 text-rose-700'
-                                    : isRowActive
-                                    ? 'bg-blue-100/70 text-blue-950'
-                                    : 'bg-slate-50/80 text-slate-900'
-                                }`}
-                              >
-                                {totalMark === null || totalMark === undefined ? '-' : totalMark}
-                              </td>
-
-                              {/* Auto-Calculated CBSE Grade */}
-                              <td
-                                className={`w-[80px] min-w-[80px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 select-none cursor-default ${
-                                  isFailed
-                                    ? 'bg-rose-50 text-rose-700'
-                                    : isRowActive
-                                    ? 'bg-blue-100/70 text-blue-950'
-                                    : 'bg-slate-50/80 text-slate-800'
-                                }`}
-                              >
-                                {subGrade}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                ) : selectedSubject === 'consolidated' ? (
-                  /* =====================================================================
-                     CONSOLIDATED SHEET MARKS ENTRY TABLE (All 7 Subjects + Components)
-                     ===================================================================== */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, marksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      {!consolidatedMarksStructure.hasAnyMulti ? (
-                        /* Single Header Row for PT / Single-Component Exams */
-                        <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                          <th
-                            onClick={() => toggleSort('rollNo')}
-                            className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200 cursor-pointer align-middle"
-                          >
-                            <div className="text-center font-bold">Roll</div>
-                          </th>
-                          <th
-                            onClick={() => toggleSort('name')}
-                            className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200 cursor-pointer align-middle"
-                          >
-                            <div className="text-center font-bold">Student Name</div>
-                          </th>
-                          {consolidatedMarksStructure.sections.map((sec) => {
-                            const maxM =
-                              sec.components[0]?.maxMarks ?? sec.subject.maxMarks ?? 20;
-                            return (
-                              <th
-                                key={`single-${sec.subject.name}`}
-                                onClick={() => toggleSort(sec.subject.name)}
-                                className="py-2 px-2 text-center min-w-[96px] bg-slate-50 hover:bg-slate-100 transition-colors border-b border-l border-slate-200 text-slate-700 cursor-pointer align-middle"
-                              >
-                                <div className="font-bold text-slate-800 leading-tight">
-                                  {sec.subject.name.toUpperCase()}
-                                </div>
-                                <div className="text-[10px] font-normal text-slate-400 mt-0.5">
-                                  {maxM}
-                                </div>
-                              </th>
-                            );
-                          })}
-                          {showOverallColumns && (
-                            <>
-                              <th
-                                onClick={() => toggleSort('total')}
-                                className="py-2 px-2 text-center min-w-[92px] bg-emerald-50/70 hover:bg-emerald-100/70 transition-colors border-b border-l border-slate-300 text-emerald-950 cursor-pointer align-middle"
-                              >
-                                <div className="font-bold">GRAND TOTAL</div>
-                                <div className="text-[10px] font-normal text-emerald-700 mt-0.5">
-                                  {(processedStudents[0]
-                                    ? computedResultsMap.get(processedStudents[0].id)?.totalMax
-                                    : computedResults[0]?.totalMax) ??
-                                    consolidatedMarksStructure.sections.reduce(
-                                      (acc, s) => acc + (s.subject.maxMarks || 100),
-                                      0
-                                    )}
-                                </div>
-                              </th>
-                              <th
-                                onClick={() => toggleSort('percentage')}
-                                className="py-2 px-2 text-center min-w-[82px] bg-emerald-50/70 hover:bg-emerald-100/70 transition-colors border-b border-l border-slate-200 text-emerald-950 cursor-pointer align-middle"
-                              >
-                                <div className="font-bold">PERCENTAGE</div>
-                                <div className="text-[10px] font-normal text-emerald-700 mt-0.5">%</div>
-                              </th>
-                              <th className="py-2 px-2 text-center min-w-[64px] bg-emerald-50/70 border-b border-l border-slate-200 text-emerald-950 align-middle">
-                                <div className="font-bold">GRADE</div>
-                              </th>
-                            </>
-                          )}
-                        </tr>
-                      ) : (
-                        <>
-                          {/* Row 1: Group Headers */}
-                          <tr className="bg-slate-100 text-slate-800 font-bold uppercase tracking-wider text-[11px] select-none h-9">
-                            <th
-                              rowSpan={2}
-                              onClick={() => toggleSort('rollNo')}
-                              className="sticky left-0 z-30 bg-slate-50 py-2 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200 cursor-pointer align-middle"
-                            >
-                              <div className="text-center font-bold">Roll</div>
-                            </th>
-                            <th
-                              rowSpan={2}
-                              onClick={() => toggleSort('name')}
-                              className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200 cursor-pointer align-middle"
-                            >
-                              <div className="text-center font-bold">Student Name</div>
-                            </th>
-                            {consolidatedMarksStructure.sections.map((sec) => (
-                              <th
-                                key={`group-${sec.subject.name}`}
-                                colSpan={sec.colSpan}
-                                className="py-1.5 px-2 text-center bg-slate-100 border-b border-l border-slate-300 text-slate-900 font-bold"
-                              >
-                                {sec.subject.name.toUpperCase()}
-                              </th>
-                            ))}
-                            {showOverallColumns && (
-                              <th
-                                colSpan={3}
-                                className="py-1.5 px-2 text-center bg-emerald-50 border-b border-l border-slate-300 text-emerald-900 font-bold"
-                              >
-                                OVERALL PERFORMANCE
-                              </th>
-                            )}
-                          </tr>
-
-                          {/* Row 2: Component & Total Sub-Headers */}
-                          <tr className="bg-slate-50 text-slate-700 font-semibold uppercase tracking-wider text-[10px] select-none h-11">
-                            {consolidatedMarksStructure.sections.map((sec) => (
-                              <React.Fragment key={`sub-${sec.subject.name}`}>
-                                {sec.components.map((comp) => {
-                                  let headerLabel = comp.label.toUpperCase();
-                                  if (comp.isMainExam) {
-                                    headerLabel = `${selectedExam} ${sec.subject.name.toUpperCase()}`;
-                                  }
-                                  return (
-                                    <th
-                                      key={`${sec.subject.name}-${comp.key}`}
-                                      className="py-1.5 px-1.5 text-center min-w-[92px] bg-slate-50 border-b border-l border-slate-200 text-slate-700"
-                                    >
-                                      <div className="font-bold text-slate-800 leading-tight">{headerLabel}</div>
-                                      <div className="text-[10px] font-normal text-slate-400 mt-0.5">{comp.maxMarks}</div>
-                                    </th>
-                                  );
-                                })}
-                                {sec.isMulti && (
-                                  <>
-                                    <th
-                                      onClick={() => toggleSort(sec.subject.name)}
-                                      className="py-1.5 px-1.5 text-center min-w-[78px] bg-slate-100/80 border-b border-l border-slate-200 text-slate-900 cursor-pointer hover:bg-slate-200/60"
-                                    >
-                                      <div className="font-bold">TOTAL</div>
-                                      <div className="text-[10px] font-normal text-slate-500 mt-0.5">
-                                        {sec.subject.maxMarks || 100}
-                                      </div>
-                                    </th>
-                                    <th className="py-1.5 px-1.5 text-center min-w-[64px] bg-slate-100/80 border-b border-l border-slate-200 text-slate-900">
-                                      <div className="font-bold">GRADE</div>
-                                    </th>
-                                  </>
-                                )}
-                              </React.Fragment>
-                            ))}
-                            {showOverallColumns && (
-                              <>
-                                <th
-                                  onClick={() => toggleSort('total')}
-                                  className="py-1.5 px-2 text-center min-w-[92px] bg-emerald-50/70 border-b border-l border-slate-300 text-emerald-950 cursor-pointer"
-                                >
-                                  <div className="font-bold">GRAND TOTAL</div>
-                                  <div className="text-[10px] font-normal text-emerald-700 mt-0.5">
-                                    {(processedStudents[0]
-                                      ? computedResultsMap.get(processedStudents[0].id)?.totalMax
-                                      : computedResults[0]?.totalMax) ??
-                                      consolidatedMarksStructure.sections.reduce(
-                                        (acc, s) => acc + (s.subject.maxMarks || 100),
-                                        0
-                                      )}
-                                  </div>
-                                </th>
-                                <th
-                                  onClick={() => toggleSort('percentage')}
-                                  className="py-1.5 px-2 text-center min-w-[82px] bg-emerald-50/70 border-b border-l border-slate-200 text-emerald-950 cursor-pointer"
-                                >
-                                  <div className="font-bold">PERCENTAGE</div>
-                                  <div className="text-[10px] font-normal text-emerald-700 mt-0.5">%</div>
-                                </th>
-                                <th className="py-1.5 px-2 text-center min-w-[64px] bg-emerald-50/70 border-b border-l border-slate-200 text-emerald-950">
-                                  <div className="font-bold">GRADE</div>
-                                </th>
-                              </>
-                            )}
-                          </tr>
-                        </>
-                      )}
-                    </thead>
-
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={
-                              showOverallColumns
-                                ? consolidatedMarksStructure.totalCols
-                                : Math.max(2, consolidatedMarksStructure.totalCols - 3)
-                            }
-                            className="py-12 text-center text-slate-400 text-sm border-b border-slate-100"
-                          >
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const isRowActive = focusedCell?.rowIdx === rowIdx || isSelectedForReport;
-                          const computedRes = computedResultsMap.get(student.id);
-                          const totalMaxAll =
-                            computedRes?.totalMax ??
-                            consolidatedMarksStructure.sections.reduce(
-                              (acc, s) => acc + (s.subject.maxMarks || 100),
-                              0
-                            );
-                          const grandTotal =
-                            computedRes?.totalObtained ??
-                            consolidatedMarksStructure.sections.reduce(
-                              (sum, sec) => {
-                                const subName = sec.subject.name;
-                                const bd =
-                                  student.breakdowns?.[subName] ||
-                                  generateDefaultBreakdown(
-                                    student.marks[subName],
-                                    subName,
-                                    student.section
-                                  );
-                                const liveTotal = computeSubjectTotalFromBreakdown(
-                                  subName,
-                                  student.section,
-                                  bd,
-                                  sec.subject.components
-                                );
-                                const mark = sec.isMulti
-                                  ? liveTotal !== null
-                                    ? liveTotal
-                                    : student.marks[subName]
-                                  : student.marks[subName];
-                                return sum + (typeof mark === 'number' ? mark : 0);
-                              },
-                              0
-                            );
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => setSelectedStudentId(student.id)}
-                              onContextMenu={(e) => handleRowContextMenu(e, student)}
-                              className={`group/row transition-colors cursor-pointer h-10 min-h-10 max-h-10 ${
-                                isRowActive
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              {/* Frozen Roll Number */}
-                              <td
-                                className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 transition-colors select-none cursor-default ${
-                                  isRowActive
-                                    ? 'bg-blue-100 font-bold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                {student.rollNo}
-                              </td>
-
-                              {/* Frozen Student Name */}
-                              <td
-                                className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 transition-colors ${
-                                  isRowActive
-                                    ? 'bg-blue-100 font-semibold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-1.5 w-full group/name">
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSelectedStudentId(student.id);
-                                      setActiveTab('reportcards');
-                                    }}
-                                    title="View official report card"
-                                    className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate flex-1"
-                                  >
-                                    <span className="truncate">{student.name}</span>
-                                    {selectedClass === 'all' && (
-                                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
-                                        {student.section}
-                                      </span>
-                                    )}
-                                    <ChevronRight className="w-3 h-3 text-slate-400 opacity-0 group-hover/name:opacity-100 transition-opacity shrink-0" />
-                                  </button>
-                                  {userRole === 'admin' && (
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSelectedStudentId(student.id);
-                                        setEditingStudent(student);
-                                      }}
-                                      title={`Edit details for ${student.name}`}
-                                      className="opacity-0 group-hover/name:opacity-100 p-1 text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-all shrink-0"
-                                    >
-                                      <Edit2 className="w-3 h-3" />
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-
-                              {/* Subject Component & Total Cells */}
-                              {consolidatedMarksStructure.sections.map((sec) => {
-                                const subName = sec.subject.name;
-                                const bd =
-                                  student.breakdowns?.[subName] ||
-                                  generateDefaultBreakdown(
-                                    student.marks[subName],
-                                    subName,
-                                    student.section
-                                  );
-                                const liveTotalFromBd = computeSubjectTotalFromBreakdown(
-                                  subName,
-                                  student.section,
-                                  bd,
-                                  sec.subject.components
-                                );
-                                const totalMark = sec.isMulti
-                                  ? liveTotalFromBd !== null
-                                    ? liveTotalFromBd
-                                    : student.marks[subName]
-                                  : student.marks[subName];
-
-                                const subMax = sec.subject.maxMarks || 100;
-                                const subPct =
-                                  typeof totalMark === 'number' && subMax > 0
-                                    ? (totalMark / subMax) * 100
-                                    : 0;
-                                const subGrade =
-                                  totalMark === 'AB'
-                                    ? 'AB'
-                                    : typeof totalMark === 'number'
-                                    ? computeCbseGrade(subPct)
-                                    : '-';
-
-                                return (
-                                  <React.Fragment key={`cells-${student.id}-${subName}`}>
-                                      {sec.components.map((comp) => {
-                                        const isCellLocked = !canUserEditSubjectInClass(
-                                          student.section,
-                                          subName,
-                                          userRole,
-                                          teacherProfile
-                                        );
-                                        const flatColIdx =
-                                          consolidatedMarksStructure.flatColIndexByKey[
-                                            `${subName}::${comp.key}`
-                                          ] ?? 0;
-                                        const rawVal = sec.isMulti ? bd[comp.key] : student.marks[subName];
-                                        const displayVal =
-                                          rawVal === null || rawVal === undefined ? '' : String(rawVal);
-                                        return (
-                                          <td
-                                            key={`${student.id}-${subName}-${comp.key}`}
-                                            className="min-w-[92px] h-10 p-0 border-b border-l border-slate-200 relative transition-colors"
-                                          >
-                                            <input
-                                              ref={(el) => {
-                                                consolidatedCellRefs.current[`${rowIdx}-${flatColIdx}`] = el;
-                                              }}
-                                              data-excel-cell="true"
-                                              type="text"
-                                              readOnly={isCellLocked}
-                                              value={displayVal}
-                                              placeholder={`/${comp.maxMarks}`}
-                                              onFocus={(e) => {
-                                                setSelectedStudentId(student.id);
-                                                ensureCellVisible(e.currentTarget);
-                                              }}
-                                              onKeyDown={(e) => {
-                                                const totalColsCount =
-                                                  consolidatedMarksStructure.editableCols.length;
-                                                const focusConsolidated = (r: number, c: number) => {
-                                                  const targetInput =
-                                                    consolidatedCellRefs.current[`${r}-${c}`];
-                                                  if (targetInput) {
-                                                    targetInput.focus({ preventScroll: true });
-                                                    targetInput.select();
-                                                    ensureCellVisible(targetInput);
-                                                    if (paginatedStudents[r]) {
-                                                      setSelectedStudentId(paginatedStudents[r].id);
-                                                    }
-                                                  }
-                                                };
-
-                                                if (
-                                                  (e.ctrlKey || e.metaKey) &&
-                                                  (e.key === 'z' || e.key === 'Z')
-                                                ) {
-                                                  e.preventDefault();
-                                                  if (e.shiftKey) handleRedo();
-                                                  else handleUndo();
-                                                  return;
-                                                }
-                                                if (
-                                                  (e.ctrlKey || e.metaKey) &&
-                                                  (e.key === 'y' || e.key === 'Y')
-                                                ) {
-                                                  e.preventDefault();
-                                                  handleRedo();
-                                                  return;
-                                                }
-                                                if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                                                  e.preventDefault();
-                                                  const nextRow =
-                                                    e.key === 'Enter' && e.shiftKey
-                                                      ? Math.max(0, rowIdx - 1)
-                                                      : Math.min(
-                                                          paginatedStudents.length - 1,
-                                                          rowIdx + 1
-                                                        );
-                                                  focusConsolidated(nextRow, flatColIdx);
-                                                  return;
-                                                }
-                                                if (e.key === 'ArrowUp') {
-                                                  e.preventDefault();
-                                                  focusConsolidated(
-                                                    Math.max(0, rowIdx - 1),
-                                                    flatColIdx
-                                                  );
-                                                  return;
-                                                }
-                                                if (e.key === 'Tab') {
-                                                  e.preventDefault();
-                                                  if (e.shiftKey) {
-                                                    if (flatColIdx > 0) {
-                                                      focusConsolidated(rowIdx, flatColIdx - 1);
-                                                    } else if (rowIdx > 0 && totalColsCount > 0) {
-                                                      focusConsolidated(
-                                                        rowIdx - 1,
-                                                        totalColsCount - 1
-                                                      );
-                                                    }
-                                                  } else {
-                                                    if (flatColIdx < totalColsCount - 1) {
-                                                      focusConsolidated(rowIdx, flatColIdx + 1);
-                                                    } else if (
-                                                      rowIdx <
-                                                      paginatedStudents.length - 1
-                                                    ) {
-                                                      focusConsolidated(rowIdx + 1, 0);
-                                                    }
-                                                  }
-                                                  return;
-                                                }
-                                                if (e.key === 'ArrowRight') {
-                                                  const cursorAtEnd =
-                                                    e.currentTarget.selectionStart ===
-                                                      e.currentTarget.value.length &&
-                                                    e.currentTarget.selectionEnd ===
-                                                      e.currentTarget.value.length;
-                                                  if (cursorAtEnd && flatColIdx < totalColsCount - 1) {
-                                                    e.preventDefault();
-                                                    focusConsolidated(rowIdx, flatColIdx + 1);
-                                                  }
-                                                  return;
-                                                }
-                                                if (e.key === 'ArrowLeft') {
-                                                  const cursorAtStart =
-                                                    e.currentTarget.selectionStart === 0 &&
-                                                    e.currentTarget.selectionEnd === 0;
-                                                  if (cursorAtStart && flatColIdx > 0) {
-                                                    e.preventDefault();
-                                                    focusConsolidated(rowIdx, flatColIdx - 1);
-                                                  }
-                                                  return;
-                                                }
-                                                if (
-                                                  isCellLocked &&
-                                                  ((e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ||
-                                                    e.key === 'Backspace' ||
-                                                    e.key === 'Delete')
-                                                ) {
-                                                  e.preventDefault();
-                                                  return;
-                                                }
-                                              }}
-                                              onPaste={(e) => {
-                                                const clip = e.clipboardData.getData('text');
-                                                if (!clip || (!clip.includes('\t') && !clip.includes('\n'))) {
-                                                  if (isCellLocked) {
-                                                    e.preventDefault();
-                                                    showToast('View-only cell: you can only edit your mapped subject.');
-                                                  }
-                                                  return;
-                                                }
-                                                e.preventDefault();
-                                                const rowsData = clip
-                                                  .split(/\r?\n/)
-                                                  .filter((r) => r.length > 0);
-                                                const editableCols =
-                                                  consolidatedMarksStructure.editableCols;
-                                                const updatedRoster = [...students];
-                                                let pastedCellCount = 0;
-                                                let blockedCellCount = 0;
-                                                const deltas: MarkDeltaItem[] = [];
-                                                rowsData.forEach((rowStr, rOff) => {
-                                                  const targetStu =
-                                                    paginatedStudents[rowIdx + rOff];
-                                                  if (!targetStu) return;
-                                                  const stIdx = updatedRoster.findIndex(
-                                                    (s) => s.id === targetStu.id
-                                                  );
-                                                  if (stIdx === -1) return;
-                                                  let nextStu = {
-                                                    ...updatedRoster[stIdx],
-                                                    marks: { ...updatedRoster[stIdx].marks },
-                                                    breakdowns: {
-                                                      ...(updatedRoster[stIdx].breakdowns || {}),
-                                                    },
-                                                  };
-                                                  const cells = rowStr.split('\t');
-                                                  let rowModified = false;
-                                                  const touchedMultiSubjects = new Set<string>();
-                                                  cells.forEach((cellVal, cOff) => {
-                                                    const colDef = editableCols[flatColIdx + cOff];
-                                                    if (!colDef) return;
-                                                    if (
-                                                      !canUserEditSubjectInClass(
-                                                        nextStu.section,
-                                                        colDef.subjectName,
-                                                        userRole,
-                                                        teacherProfile
-                                                      )
-                                                    ) {
-                                                      blockedCellCount++;
-                                                      return;
-                                                    }
-                                                    const trimmed = cellVal.trim();
-                                                    let parsedVal: number | 'AB' | null = null;
-                                                    if (
-                                                      trimmed.toUpperCase() === 'AB' ||
-                                                      trimmed.toUpperCase() === 'A'
-                                                    ) {
-                                                      parsedVal = 'AB';
-                                                    } else if (trimmed !== '') {
-                                                      const num = parseFloat(trimmed);
-                                                      if (!isNaN(num)) {
-                                                        parsedVal = Math.min(
-                                                          colDef.maxMarks,
-                                                          Math.max(0, Math.round(num))
-                                                        );
-                                                      }
-                                                    }
-                                                    if (colDef.isMulti) {
-                                                      const prevBd =
-                                                        nextStu.breakdowns[colDef.subjectName] ||
-                                                        generateDefaultBreakdown(
-                                                          nextStu.marks[colDef.subjectName],
-                                                          colDef.subjectName,
-                                                          nextStu.section
-                                                        );
-                                                      const nextBd: SubjectBreakdown = {
-                                                        ...prevBd,
-                                                        [colDef.compKey]: parsedVal,
-                                                      };
-                                                      const subCfg = getEffectiveExamConfigForClass(
-                                                        baseExamConfig,
-                                                        nextStu.section
-                                                      ).subjects.find(
-                                                        (sub) => sub.name === colDef.subjectName
-                                                      );
-                                                      const computedTotal =
-                                                        computeSubjectTotalFromBreakdown(
-                                                          colDef.subjectName,
-                                                          nextStu.section,
-                                                          nextBd,
-                                                          subCfg?.components
-                                                        );
-                                                      nextStu.marks[colDef.subjectName] =
-                                                        computedTotal;
-                                                      const hasAnyBd = Object.values(nextBd).some(
-                                                        (v) =>
-                                                          v !== null &&
-                                                          v !== undefined &&
-                                                          v !== ('' as unknown)
-                                                      );
-                                                      if (computedTotal === null && !hasAnyBd) {
-                                                        delete nextStu.breakdowns[
-                                                          colDef.subjectName
-                                                        ];
-                                                      } else {
-                                                        nextStu.breakdowns[colDef.subjectName] =
-                                                          nextBd;
-                                                      }
-                                                      touchedMultiSubjects.add(colDef.subjectName);
-                                                    } else {
-                                                      nextStu.marks[colDef.subjectName] = parsedVal;
-                                                      const subCfg = getEffectiveExamConfigForClass(
-                                                        baseExamConfig,
-                                                        nextStu.section
-                                                      ).subjects.find(
-                                                        (sub) => sub.name === colDef.subjectName
-                                                      );
-                                                      const syncedBd = syncBreakdownWithTotal(
-                                                        parsedVal,
-                                                        colDef.subjectName,
-                                                        nextStu.section,
-                                                        subCfg?.components,
-                                                        nextStu.breakdowns[colDef.subjectName]
-                                                      );
-                                                      if (syncedBd) {
-                                                        nextStu.breakdowns[colDef.subjectName] =
-                                                          syncedBd;
-                                                      } else {
-                                                        delete nextStu.breakdowns[
-                                                          colDef.subjectName
-                                                        ];
-                                                      }
-                                                      deltas.push({
-                                                        kind: 'subject_mark',
-                                                        studentId: nextStu.id,
-                                                        examId: selectedExam,
-                                                        subject: colDef.subjectName,
-                                                        value: parsedVal,
-                                                        breakdown: syncedBd,
-                                                      });
-                                                    }
-                                                    rowModified = true;
-                                                    pastedCellCount++;
-                                                  });
-                                                  touchedMultiSubjects.forEach((subName) => {
-                                                    deltas.push({
-                                                      kind: 'internal_breakdown',
-                                                      studentId: nextStu.id,
-                                                      examId: selectedExam,
-                                                      subject: subName,
-                                                      breakdown: nextStu.breakdowns[subName] || {},
-                                                      total: nextStu.marks[subName] ?? null,
-                                                    });
-                                                  });
-                                                  if (rowModified) {
-                                                    updatedRoster[stIdx] = nextStu;
-                                                  }
-                                                });
-                                                if (pastedCellCount === 0) {
-                                                  if (blockedCellCount > 0) {
-                                                    showToast('View-only cells cannot be edited.');
-                                                  }
-                                                  return;
-                                                }
-                                                pushUndoSnapshot(students);
-                                                setStudents(updatedRoster);
-                                                syncStoresForExam(selectedExam, updatedRoster);
-                                                if (deltas.length > 0) {
-                                                  sendInstantMarkDeltas(deltas, updatedRoster);
-                                                }
-                                                triggerAutoSync(updatedRoster);
-                                                showToast(
-                                                  blockedCellCount > 0
-                                                    ? `Pasted ${pastedCellCount} editable cell${pastedCellCount > 1 ? 's' : ''} (${blockedCellCount} view-only cell${blockedCellCount > 1 ? 's' : ''} skipped)`
-                                                    : `Pasted ${rowsData.length} row${rowsData.length > 1 ? 's' : ''} of marks`
-                                                );
-                                              }}
-                                              onChange={(e) => {
-                                                if (isCellLocked) return;
-                                                if (sec.isMulti) {
-                                                  handleInternalCellChange(
-                                                    student.id,
-                                                    subName,
-                                                    comp.key,
-                                                    e.target.value
-                                                  );
-                                                } else {
-                                                  handleMarkChange(student.id, subName, e.target.value);
-                                                }
-                                              }}
-                                              className={`w-full h-10 px-1 text-center font-mono tabular-nums text-xs font-semibold bg-transparent focus:bg-white focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none ${
-                                                isCellLocked
-                                                  ? 'text-slate-500 caret-transparent select-none cursor-default'
-                                                  : 'text-slate-800'
-                                              }`}
-                                            />
-                                          </td>
-                                        );
-                                      })}
-                                    {sec.isMulti && (
-                                      <>
-                                        <td className="min-w-[78px] h-10 p-0 text-center font-mono tabular-nums text-xs font-extrabold border-b border-l border-slate-200 bg-slate-50/90 text-slate-900 select-none">
-                                          {totalMark === null || totalMark === undefined ? '-' : totalMark}
-                                        </td>
-                                        <td className="min-w-[64px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-slate-50/90 text-slate-800 select-none">
-                                          {subGrade}
-                                        </td>
-                                      </>
-                                    )}
-                                  </React.Fragment>
-                                );
-                              })}
-
-                              {/* Overall Performance Cells (Admin & Class Teacher only) */}
-                              {showOverallColumns && (
-                                <>
-                                  <td className="min-w-[92px] h-10 p-0 text-center font-mono tabular-nums text-xs font-extrabold border-b border-l border-slate-300 bg-emerald-50/40 text-emerald-950 select-none">
-                                    {grandTotal}
-                                  </td>
-                                  <td className="min-w-[82px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-emerald-50/40 text-emerald-950 select-none">
-                                    {computedRes
-                                      ? computedRes.percentage.toFixed(2)
-                                      : totalMaxAll > 0
-                                      ? ((grandTotal / totalMaxAll) * 100).toFixed(2)
-                                      : '0.00'}
-                                    %
-                                  </td>
-                                  <td className="min-w-[64px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-emerald-50/40 text-emerald-950 select-none">
-                                    {computedRes
-                                      ? computedRes.grade
-                                      : computeCbseGrade(totalMaxAll > 0 ? (grandTotal / totalMaxAll) * 100 : 0)}
-                                  </td>
-                                </>
-                              )}
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                ) : (
-                  /* All 7 Subjects Consolidated Summary Grid */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, marksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                        {/* Frozen Roll Header */}
-                        <th
-                          onClick={() => toggleSort('rollNo')}
-                          className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Roll</div>
-                        </th>
-
-                        {/* Frozen Student Name Header */}
-                        <th
-                          onClick={() => toggleSort('name')}
-                          className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Student Name</div>
-                        </th>
-
-                        {/* 7 Subjects with Centered Headers & Direct Switch Icon */}
-                        {displayedSubjects.map((sub) => {
-                          const isColActive = focusedCell?.colKey === sub.name;
-                          const isLocked = false;
-
-                          return (
-                            <th
-                              key={sub.name}
-                              onClick={() => toggleSort(sub.name)}
-                              className={`py-2 px-1 text-center w-[74px] min-w-[74px] max-w-[74px] bg-slate-50 border-b border-l border-slate-200 transition-colors relative group cursor-pointer ${
-                                isColActive
-                                  ? 'bg-blue-50 text-blue-900 font-bold border-blue-200'
-                                  : 'hover:bg-slate-100 text-slate-700'
-                              }`}
-                              title={`${sub.name} (Max: ${sub.maxMarks}) | Click to sort`}
-                            >
-                              <div className="flex items-center justify-center">
-                                <span className="font-bold text-slate-800">{getSubjectHeaderLabel(sub.name).toUpperCase()}</span>
-                              </div>
-                              <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">
-                                {sub.maxMarks}
-                              </div>
-                            </th>
-                          );
-                        })}
-
-                        {showOverallColumns ? (
-                          <>
-                            {/* Total Sortable */}
-                            <th
-                              onClick={() => toggleSort('total')}
-                              className="py-2 px-1 text-center w-[70px] min-w-[70px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors cursor-pointer"
-                            >
-                              <div className="text-center font-bold text-slate-800">TOTAL</div>
-                              <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">
-                                {selectedClass === 'all' && isPtExam(selectedExam)
-                                  ? '120 / 140'
-                                  : (processedStudents[0]
-                                      ? computedResultsMap.get(processedStudents[0].id)?.totalMax
-                                      : computedResults[0]?.totalMax) ??
-                                    displayedSubjects.reduce((sum, s) => sum + (s.maxMarks || 0), 0)}
-                              </div>
-                            </th>
-
-                            {/* Percentage Sortable */}
-                            <th
-                              onClick={() => toggleSort('percentage')}
-                              className="py-2 px-1 text-center w-[72px] min-w-[72px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors cursor-pointer"
-                            >
-                              <div className="text-center font-bold text-slate-800">PCT (%)</div>
-                              <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">%</div>
-                            </th>
-
-                            {/* Grade */}
-                            <th className="py-2 px-1 text-center w-[58px] min-w-[58px] bg-slate-50 border-b border-l border-slate-200">
-                              <div className="text-center font-bold text-slate-800">GRADE</div>
-                            </th>
-
-                            {/* Rank Sortable */}
-                            <th
-                              onClick={() => toggleSort('rank')}
-                              className="py-2 px-1 text-center w-[54px] min-w-[54px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors cursor-pointer"
-                            >
-                              <div className="text-center font-bold text-slate-800">RANK</div>
-                              <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">CLASS</div>
-                            </th>
-                          </>
-                        ) : (
-                          <>
-                            <th
-                              onClick={() => toggleSort('percentage')}
-                              className="py-2 px-1 text-center w-[78px] min-w-[78px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors cursor-pointer"
-                            >
-                              <div className="text-center font-bold text-slate-800">PCT (%)</div>
-                              <div className="text-[10px] font-normal text-slate-400 text-center mt-0.5">%</div>
-                            </th>
-                            <th className="py-2 px-1 text-center w-[66px] min-w-[66px] bg-slate-50 border-b border-l border-slate-200">
-                              <div className="text-center font-bold text-slate-800">GRADE</div>
-                            </th>
-                          </>
-                        )}
-                      </tr>
-                    </thead>
-
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={2 + displayedSubjects.length + (showOverallColumns ? 4 : 2)}
-                            className="py-12 text-center text-slate-400 text-sm border-b border-slate-100"
-                          >
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const result = computedResultsMap.get(student.id);
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const isRowActive = focusedCell?.rowIdx === rowIdx || isSelectedForReport;
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => {
-                                setSelectedStudentId(student.id);
-                                setFocusedCell((prev) => ({ rowIdx, colKey: prev?.colKey || activeSubjects[0]?.name || 'English' }));
-                              }}
-                              onContextMenu={(e) => handleRowContextMenu(e, student)}
-                              className={`group/row transition-colors cursor-pointer h-10 min-h-10 max-h-10 ${
-                                isRowActive
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              {/* Frozen Roll Number */}
-                              <td className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 transition-colors select-none cursor-default ${
-                                isRowActive
-                                  ? 'bg-blue-100 font-bold text-blue-950'
-                                  : 'bg-white group-hover/row:bg-slate-100'
-                              }`}>
-                                {student.rollNo}
-                              </td>
-
-                              {/* Frozen Student Name */}
-                              <td className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 transition-colors ${
-                                isRowActive
-                                  ? 'bg-blue-100 font-semibold text-blue-950'
-                                  : 'bg-white group-hover/row:bg-slate-100'
-                              }`}>
-                                <div className="flex items-center justify-between gap-1.5 w-full group/name">
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSelectedStudentId(student.id);
-                                      setActiveTab('reportcards');
-                                    }}
-                                    title="View official report card"
-                                    className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate flex-1"
-                                  >
-                                    <span className="truncate">{student.name}</span>
-                                    {selectedClass === 'all' && (
-                                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
-                                        {student.section}
-                                      </span>
-                                    )}
-                                    <ChevronRight className="w-3 h-3 text-slate-400 opacity-0 group-hover/name:opacity-100 transition-opacity shrink-0" />
-                                  </button>
-                                  {userRole === 'admin' && (
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSelectedStudentId(student.id);
-                                        setEditingStudent(student);
-                                      }}
-                                      title={`Edit details for ${student.name}`}
-                                      className="opacity-0 group-hover/name:opacity-100 p-1 text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-all shrink-0"
-                                    >
-                                      <Edit2 className="w-3 h-3" />
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-
-                              {/* Subject Marks Editable Cells */}
-                              {displayedSubjects.map((sub, subIdx) => {
-                                const isCsNotInClassPt =
-                                  isPtExam(selectedExam) &&
-                                  (sub.name.toLowerCase() === 'computer science' ||
-                                    sub.name.toLowerCase() === 'cs') &&
-                                  !hasCsInPtExam(student.section, student.class);
-                                const isLocked =
-                                  isCsNotInClassPt ||
-                                  !canUserEditSubjectInClass(
-                                    student.section,
-                                    sub.name,
-                                    userRole,
-                                    teacherProfile
-                                  );
-                                const markVal = isCsNotInClassPt ? null : student.marks[sub.name];
-                                const isFocused =
-                                  focusedCell?.rowIdx === rowIdx &&
-                                  focusedCell?.colKey === sub.name;
-                                const displayVal = isCsNotInClassPt
-                                  ? '-'
-                                  : markVal === null || markVal === undefined
-                                  ? ''
-                                  : markVal === 'AB'
-                                  ? 'AB'
-                                  : markVal;
-
-                                const isFailed =
-                                  !isCsNotInClassPt &&
-                                  markVal !== null &&
-                                  markVal !== undefined &&
-                                  (markVal === 'AB' || Number(markVal) < sub.passMarks);
-
-                                const isInRange =
-                                  normalizedRange !== null &&
-                                  rowIdx >= normalizedRange.minRow &&
-                                  rowIdx <= normalizedRange.maxRow &&
-                                  subIdx >= normalizedRange.minCol &&
-                                  subIdx <= normalizedRange.maxCol;
-
-                                const isRangeTop = isInRange && rowIdx === normalizedRange.minRow;
-                                const isRangeBottom = isInRange && rowIdx === normalizedRange.maxRow;
-                                const isRangeLeft = isInRange && subIdx === normalizedRange.minCol;
-                                const isRangeRight = isInRange && subIdx === normalizedRange.maxCol;
-
-                                const rangeShadows: string[] = [];
-                                if (isInRange && normalizedRange && normalizedRange.cellCount > 1) {
-                                  if (isRangeTop) rangeShadows.push('inset 0 2px 0 0 #1d4ed8');
-                                  if (isRangeBottom) rangeShadows.push('inset 0 -2px 0 0 #1d4ed8');
-                                  if (isRangeLeft) rangeShadows.push('inset 2px 0 0 0 #1d4ed8');
-                                  if (isRangeRight) rangeShadows.push('inset -2px 0 0 0 #1d4ed8');
-                                }
-                                const compoundBoxShadow = rangeShadows.length > 0 ? rangeShadows.join(', ') : undefined;
-
-                                const isInsideActiveRange =
-                                  normalizedRange !== null &&
-                                  normalizedRange.cellCount > 1 &&
-                                  rowIdx >= normalizedRange.minRow &&
-                                  rowIdx <= normalizedRange.maxRow &&
-                                  subIdx >= normalizedRange.minCol &&
-                                  subIdx <= normalizedRange.maxCol;
-
-                                return (
-                                  <td
-                                    key={sub.name}
-                                    onClick={() => {
-                                      const targetInput = cellInputRefs.current[`${rowIdx}-${sub.name}`];
-                                      if (targetInput) {
-                                        targetInput.focus();
-                                      }
-                                    }}
-                                    onDoubleClick={(e) => {
-                                      if (!isLocked && e.altKey && sub.components && sub.components.length > 1) {
-                                        setInternalModalData({ student, subjectName: sub.name });
-                                      } else {
-                                        replaceOnNextKeyRef.current = false;
-                                        setIsCellEditing(true);
-                                      }
-                                    }}
-                                    onMouseDown={(e) => {
-                                      if (e.button !== 0) return;
-                                      replaceOnNextKeyRef.current = true;
-                                      setIsCellEditing(false);
-                                      if (e.shiftKey) {
-                                        isShiftSelectingRef.current = true;
-                                        setSelectedRange((prev) => {
-                                          const start = prev ? prev.start : { rowIdx, colIdx: subIdx };
-                                          return { start, end: { rowIdx, colIdx: subIdx } };
-                                        });
-                                      } else {
-                                        if (!isInsideActiveRange) {
-                                          isSelectingRef.current = true;
-                                          setIsSelecting(true);
-                                          setSelectedRange({
-                                            start: { rowIdx, colIdx: subIdx },
-                                            end: { rowIdx, colIdx: subIdx },
-                                          });
-                                        }
-                                        setFocusedCell({ rowIdx, colKey: sub.name });
-                                        setSelectedStudentId(student.id);
-                                      }
-                                      const targetInput = cellInputRefs.current[`${rowIdx}-${sub.name}`];
-                                      if (targetInput) {
-                                        targetInput.focus();
-                                      }
-                                    }}
-                                    onMouseEnter={() => {
-                                      if (isSelectingRef.current || isSelecting) {
-                                        setSelectedRange((prev) =>
-                                          prev
-                                            ? { start: prev.start, end: { rowIdx, colIdx: subIdx } }
-                                            : { start: { rowIdx, colIdx: subIdx }, end: { rowIdx, colIdx: subIdx } }
-                                        );
-                                      }
-                                    }}
-                                    style={{ boxShadow: compoundBoxShadow }}
-                                    className={`w-[74px] min-w-[74px] max-w-[74px] h-10 p-0 border-b border-l border-slate-200 relative transition-colors box-border ${
-                                      isInRange && normalizedRange && normalizedRange.cellCount > 1
-                                        ? 'bg-blue-500/15'
-                                        : isFocused
-                                        ? 'bg-white shadow-xs'
-                                        : isFailed
-                                        ? isRowActive ? 'bg-rose-100/60' : 'bg-rose-50/60 group-hover/row:bg-rose-100/40'
-                                        : isRowActive
-                                        ? 'bg-blue-50/80'
-                                        : 'bg-transparent group-hover/row:bg-slate-100/70'
-                                    } ${
-                                      isFocused && (!normalizedRange || normalizedRange.cellCount <= 1)
-                                        ? 'ring-2 ring-inset ring-blue-600 z-10'
-                                        : ''
-                                    } cursor-cell`}
-                                  >
-                                    <input
-                                      ref={(el) => {
-                                        cellInputRefs.current[`${rowIdx}-${sub.name}`] = el;
-                                      }}
-                                      data-excel-cell="true"
-                                      type="text"
-                                      readOnly={isLocked}
-                                      value={displayVal}
-                                      onFocus={() => {
-                                        replaceOnNextKeyRef.current = true;
-                                        setIsCellEditing(false);
-                                        setFocusedCell({ rowIdx, colKey: sub.name });
-                                        setSelectedStudentId(student.id);
-                                        if (!isSelectingRef.current && !isSelecting && !isShiftSelectingRef.current && !isInsideActiveRange) {
-                                          setSelectedRange({
-                                            start: { rowIdx, colIdx: subIdx },
-                                            end: { rowIdx, colIdx: subIdx },
-                                          });
-                                        }
-                                        isShiftSelectingRef.current = false;
-                                      }}
-                                      onMouseDown={(e) => {
-                                        if (e.button !== 0) return;
-                                        replaceOnNextKeyRef.current = true;
-                                        setIsCellEditing(false);
-                                        if (e.shiftKey) {
-                                          isShiftSelectingRef.current = true;
-                                          setSelectedRange((prev) => {
-                                            const start = prev ? prev.start : { rowIdx, colIdx: subIdx };
-                                            return { start, end: { rowIdx, colIdx: subIdx } };
-                                          });
-                                        } else if (!isInsideActiveRange) {
-                                          isSelectingRef.current = true;
-                                          setIsSelecting(true);
-                                          setSelectedRange({
-                                            start: { rowIdx, colIdx: subIdx },
-                                            end: { rowIdx, colIdx: subIdx },
-                                          });
-                                          setFocusedCell({ rowIdx, colKey: sub.name });
-                                          setSelectedStudentId(student.id);
-                                        }
-                                      }}
-                                      onMouseEnter={() => {
-                                        if (isSelectingRef.current || isSelecting) {
-                                          setSelectedRange((prev) =>
-                                            prev
-                                              ? { start: prev.start, end: { rowIdx, colIdx: subIdx } }
-                                              : { start: { rowIdx, colIdx: subIdx }, end: { rowIdx, colIdx: subIdx } }
-                                          );
-                                        }
-                                      }}
-                                      onDoubleClick={(e) => {
-                                        if (!isLocked && e.altKey && sub.components && sub.components.length > 1) {
-                                          setInternalModalData({ student, subjectName: sub.name });
-                                        } else {
-                                          replaceOnNextKeyRef.current = false;
-                                          setIsCellEditing(true);
-                                        }
-                                      }}
-                                      onMouseUp={() => {
-                                        isSelectingRef.current = false;
-                                        setIsSelecting(false);
-                                      }}
-                                      onDragStart={(e) => e.preventDefault()}
-                                      onChange={(e) => {
-                                        handleMarkChange(student.id, sub.name, e.target.value);
-                                      }}
-                                      onKeyDown={(e) =>
-                                        handleCellKeyDown(e, rowIdx, sub.name, student.id, isLocked)
-                                      }
-                                      onPaste={(e) => {
-                                        handlePaste(e, rowIdx, sub.name);
-                                      }}
-                                      className={`w-full h-10 px-1 text-center font-mono tabular-nums text-xs font-semibold bg-transparent focus:outline-none transition-none ${
-                                        isLocked
-                                          ? 'caret-transparent select-none cursor-default selection:bg-transparent'
-                                          : 'select-text cursor-cell selection:bg-transparent selection:text-slate-900'
-                                      } ${
-                                        isFocused
-                                          ? 'text-slate-950 font-semibold'
-                                          : 'text-slate-800'
-                                      } ${isFailed ? 'text-rose-700 font-bold' : ''}`}
-                                    />
-                                  </td>
-                                );
-                              })}
-
-                              {showOverallColumns ? (
-                                <>
-                                  {/* Total Marks */}
-                                  <td className={`w-[70px] min-w-[70px] h-10 p-0 text-center font-mono tabular-nums font-semibold border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                    isRowActive ? 'bg-blue-50/90 text-blue-950 font-bold' : 'text-slate-900 group-hover/row:bg-slate-100/70'
-                                  }`}>
-                                    {selectedClass === 'all' && isPtExam(selectedExam)
-                                      ? `${result?.totalObtained ?? 0}/${result?.totalMax ?? 120}`
-                                      : result?.totalObtained ?? 0}
-                                  </td>
-
-                                  {/* Percentage */}
-                                  <td className={`w-[72px] min-w-[72px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                    isRowActive ? 'bg-blue-50/90 text-blue-950 font-bold' : 'text-slate-800 group-hover/row:bg-slate-100/70'
-                                  }`}>
-                                    {result ? `${result.percentage.toFixed(1)}%` : '0.0%'}
-                                  </td>
-
-                                  {/* Grade */}
-                                  <td className={`w-[58px] min-w-[58px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                    isRowActive ? 'bg-blue-50/90 text-blue-950 font-bold' : 'text-slate-800 group-hover/row:bg-slate-100/70'
-                                  }`}>
-                                    {result?.grade ?? 'E2'}
-                                  </td>
-
-                                  {/* Rank */}
-                                  <td className={`w-[54px] min-w-[54px] h-10 p-0 text-center font-mono text-xs border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                    isRowActive ? 'bg-blue-50/90' : 'group-hover/row:bg-slate-100/70'
-                                  }`}>
-                                    {result?.rank ? (
-                                      <span className="text-slate-900 font-bold">
-                                        #{result.rank}
-                                      </span>
-                                    ) : '-'}
-                                  </td>
-                                </>
-                              ) : (() => {
-                                const singleSub = displayedSubjects[0];
-                                const markVal = singleSub ? student.marks[singleSub.name] : null;
-                                const subMax = singleSub?.maxMarks || 100;
-                                const pctStr =
-                                  markVal === 'AB'
-                                    ? 'AB'
-                                    : typeof markVal === 'number' && subMax > 0
-                                    ? `${((markVal / subMax) * 100).toFixed(1)}%`
-                                    : '-';
-                                const subGrade =
-                                  markVal === 'AB'
-                                    ? 'AB'
-                                    : typeof markVal === 'number' && subMax > 0
-                                    ? computeCbseGrade((markVal / subMax) * 100)
-                                    : '-';
-                                return (
-                                  <>
-                                    <td className={`w-[78px] min-w-[78px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                      isRowActive ? 'bg-blue-50/90 text-blue-950 font-bold' : 'text-slate-800 group-hover/row:bg-slate-100/70'
-                                    }`}>
-                                      {pctStr}
-                                    </td>
-                                    <td className={`w-[66px] min-w-[66px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 transition-colors select-none cursor-default ${
-                                      isRowActive ? 'bg-blue-50/90 text-blue-950 font-bold' : 'text-slate-800 group-hover/row:bg-slate-100/70'
-                                    }`}>
-                                      {subGrade}
-                                    </td>
-                                  </>
-                                );
-                              })()}
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-
-
-
-              {/* Card Footer: Summary Metrics */}
-              <div className="border-t border-slate-200 bg-slate-50/80 px-5 py-2.5 flex items-center justify-between text-xs text-slate-500">
-                {/* Roster Metrics */}
-                <div className="flex items-center flex-wrap gap-2.5">
-                  <span>
-                    Class Avg: <strong className="font-semibold font-mono text-slate-800">{summaryStats.avg}%</strong>
-                  </span>
-                  <span aria-hidden="true" className="text-slate-300">·</span>
-                  <span>
-                    Highest: <strong className="font-semibold font-mono text-slate-800">{summaryStats.highest}%</strong> ({summaryStats.highestStudent})
-                  </span>
-                  <span aria-hidden="true" className="text-slate-300">·</span>
-                  <span>
-                    Pass Rate: <strong className="font-semibold font-mono text-emerald-700">{summaryStats.passRate}%</strong>
-                  </span>
-                  <span aria-hidden="true" className="text-slate-300">·</span>
-                  <span>
-                    Passed: <strong className="font-semibold font-mono text-emerald-700">{summaryStats.passCount}</strong>
-                  </span>
-                  <span aria-hidden="true" className="text-slate-300">·</span>
-                  <span>
-                    Failed: <strong className="font-semibold font-mono text-rose-600">{summaryStats.failCount}</strong>
-                  </span>
-                </div>
-
-                {/* Range Selection Stats Indicator */}
-                {rangeStats && rangeStats.cellCount > 1 && (
-                  <div className="flex items-center gap-2 bg-blue-50/90 border border-blue-200/80 text-blue-800 px-2.5 py-1 rounded-md text-[11px] font-medium shrink-0 animate-in fade-in duration-100">
-                    <span className="font-semibold text-blue-900">Selected: {rangeStats.cellCount} cells</span>
-                    <span className="text-blue-300">|</span>
-                    <span>Count: <strong className="font-mono text-blue-900">{rangeStats.numericCount}</strong></span>
-                    <span className="text-blue-300">|</span>
-                    <span>Sum: <strong className="font-mono text-blue-900">{rangeStats.sum}</strong></span>
-                    <span className="text-blue-300">|</span>
-                    <span>Avg: <strong className="font-mono text-blue-900">{rangeStats.avg}</strong></span>
-                    <span className="text-blue-300">|</span>
-                    <span>Min: <strong className="font-mono text-blue-900">{rangeStats.min}</strong></span>
-                    <span className="text-blue-300">|</span>
-                    <span>Max: <strong className="font-mono text-blue-900">{rangeStats.max}</strong></span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
+          <AppSelfHealingBoundary scope="tab-spreadsheet" moduleLabel="Student Marks" inline>
+            <MarksEntryTabPanel
+              userRole={userRole}
+              teacherProfile={teacherProfile}
+              isCurrentExamEditable={isCurrentExamEditable}
+              isClassTeacherOfSelectedClass={isClassTeacherOfSelectedClass}
+              selectedClass={selectedClass}
+              selectedExam={selectedExam}
+              liveExamId={liveExamId}
+              selectedSubject={selectedSubject}
+              searchQuery={searchQuery}
+              studentsTotalCount={students.length}
+              classes={classes}
+              visibleClassSections={visibleClassSections}
+              classCounts={classCounts}
+              examConfigs={examConfigs}
+              visibleExamConfigs={visibleExamConfigs}
+              activeSubjects={activeSubjects}
+              displayedSubjects={displayedSubjects}
+              editableSubjectsInSelectedClass={editableSubjectsInSelectedClass}
+              activeSubConfig={activeSubConfig}
+              internalFields={internalFields}
+              consolidatedMarksStructure={consolidatedMarksStructure}
+              showOverallColumns={showOverallColumns}
+              processedStudents={processedStudents}
+              paginatedStudents={paginatedStudents}
+              computedResults={computedResults}
+              computedResultsMap={computedResultsMap}
+              selectedStudentId={selectedStudentId}
+              focusedCell={focusedCell}
+              normalizedRange={normalizedRange}
+              rangeStats={rangeStats}
+              summaryStats={summaryStats}
+              marksVirtualizer={marksVirtualizer}
+              isHeaderDragging={isHeaderDragging}
+              pageSize={pageSize}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              editedMarkCellsMap={editedMarkCellsMap}
+              editedMarkBySubjectStudentMap={editedMarkBySubjectStudentMap}
+              marksScrollContainerRef={marksScrollContainerRef}
+              marksRowActionsRef={marksRowActionsRef}
+              getClassGradeLabel={getClassGradeLabel}
+              getSubjectHeaderLabel={getSubjectHeaderLabel}
+              getTeacherVisibleSubjectsForExamAndSection={getTeacherVisibleSubjectsForExamAndSection}
+              onOpenImportModal={() => {
+                setUploadError(null);
+                setIsUploadModalOpen(true);
+              }}
+              onSelectClass={(val) => {
+                if (!isStorageReadyRef.current) {
+                  userPickedClassBeforeReadyRef.current = val;
+                }
+                startTransition(() => {
+                  setSelectedClass(val);
+                  setExportClass(val);
+                  setCurrentPage(1);
+                });
+              }}
+              onSelectExam={handleExamChange}
+              onSelectSubject={(val) => {
+                setSelectedSubject(val);
+                setSelectedRange(null);
+                setIsSelecting(false);
+                if (val !== 'all' && val !== 'consolidated') {
+                  setInternalActiveSubject(val);
+                }
+              }}
+              onSearchChange={setSearchQuery}
+              onToggleSort={toggleSort}
+              onHeaderDragStart={handleHeaderDragStart}
+              onSetPageSize={setPageSize}
+              onSetCurrentPage={setCurrentPage}
+              onClearSelection={() => {
+                setSelectedRange(null);
+                setFocusedCell(null);
+              }}
+            />
+          </AppSelfHealingBoundary>
         )}
 
       {/* SPREADSHEET RIGHT-CLICK CONTEXT MENU */}
       {contextMenu && (() => {
-        const res = computedResults.find((r) => r.student.id === contextMenu.student.id);
+        const res = computedResultsMap.get(contextMenu.student.id);
         const canSeeFullReportInContext =
           userRole === 'admin' ||
           isClassTeacherForSection(
@@ -7448,21 +8617,22 @@ export default function SchoolErpPage({
                     <span className="text-[10px] text-blue-500 font-mono">⌘C</span>
                   </button>
 
-                  {(userRole === 'admin' || editableSubjectsInSelectedClass.length > 0) && (
-                    <button
-                      onClick={() => {
-                        clearSelectedRange();
-                        setContextMenu(null);
-                      }}
-                      className="w-full flex items-center justify-between px-2.5 py-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer text-left group"
-                    >
-                      <div className="flex items-center gap-2">
-                        <Trash2 className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                        <span className="font-semibold">Delete Range ({normalizedRange.cellCount} cells)</span>
-                      </div>
-                      <span className="text-[10px] text-rose-500 font-mono">Del</span>
-                    </button>
-                  )}
+                  {isCurrentExamEditable &&
+                    (userRole === 'admin' || editableSubjectsInSelectedClass.length > 0) && (
+                      <button
+                        onClick={() => {
+                          clearSelectedRange();
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center justify-between px-2.5 py-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer text-left group"
+                      >
+                        <div className="flex items-center gap-2">
+                          <Trash2 className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          <span className="font-semibold">Delete Range ({normalizedRange.cellCount} cells)</span>
+                        </div>
+                        <span className="text-[10px] text-rose-500 font-mono">Del</span>
+                      </button>
+                    )}
                   <div className="h-px bg-slate-100 my-1" />
                 </>
               )}
@@ -7501,7 +8671,7 @@ export default function SchoolErpPage({
                 </button>
               )}
 
-              {editableMultiSubjectsInContext.length > 0 && (
+              {isCurrentExamEditable && editableMultiSubjectsInContext.length > 0 && (
                 <button
                   onClick={() => {
                     const targetSubName =
@@ -7597,2260 +8767,164 @@ export default function SchoolErpPage({
             VIEW 1B: TEACHER REMARKS ENTRY LEDGER (Subject & Class Teacher)
            ======================================================== */}
         {effectiveActiveTab === 'remarks' && (
-          <div className="flex-1 flex flex-col gap-4">
-            {/* Page Header Strip */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-                  Teacher Remarks
-                </h1>
-                <p className="text-xs text-slate-500 mt-0.5 font-normal">
-                  Write subject feedback or overall class teacher remarks for each student. Anything you type here is automatically added to their report card.
-                </p>
-              </div>
-
-              {/* Action Toolbar */}
-              {(userRole === 'admin' || isClassTeacherOfSelectedClass) && (
-                <div className="flex items-center flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('reportcards')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-white" />
-                    <span>View Report Cards</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Unified Control Bar (Identical styling to Marks Entry) */}
-            <div className="bg-white border border-slate-200/80 rounded-xl p-2.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-2.5 relative z-30">
-              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5 w-full lg:w-auto">
-                {/* 1. Class Dropdown */}
-                <div className="min-w-0">
-                  <CustomSelect
-                    id="remarks-class-select"
-                    fullWidth
-                    icon={<Layers className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Class:"
-                    value={selectedClass}
-                    onChange={(val) => {
-                      if (!isStorageReadyRef.current) {
-                        userPickedClassBeforeReadyRef.current = val;
-                      }
-                      setSelectedClass(val);
-                      setExportClass(val);
-                      setCurrentPage(1);
-                      if (
-                        userRole === 'teacher' &&
-                        val !== 'all' &&
-                        getTeacherVisibleSubjectsForExamAndSection(selectedExam, val).length === 0
-                      ) {
-                        const fallbackExam = visibleExamConfigs.find(
-                          (ex) => getTeacherVisibleSubjectsForExamAndSection(ex.id, val).length > 0
-                        );
-                        if (fallbackExam && fallbackExam.id !== selectedExam) {
-                          handleExamChange(fallbackExam.id);
-                          return;
-                        }
-                      }
-                      if (isPtExam(selectedExam) && !hasCsInPtExam(val)) {
-                        if (
-                          selectedRemarkScope.toLowerCase() === 'computer science' ||
-                          selectedRemarkScope.toLowerCase() === 'cs'
-                        ) {
-                          setSelectedRemarkScope('all');
-                        }
-                      }
-                    }}
-                    options={[
-                      ...(userRole === 'admin'
-                        ? [{ value: 'all', label: `All Classes (${students.length})` }]
-                        : []),
-                      ...visibleClassSections.map((cls) => ({
-                        value: cls,
-                        label: `${getClassGradeLabel(cls)} (${classCounts[cls] || 0})`,
-                      })),
-                    ]}
-                  />
-                </div>
-
-                {/* 2. Exam Dropdown */}
-                <div className="min-w-0">
-                  <CustomSelect
-                    id="remarks-exam-select"
-                    fullWidth
-                    icon={<BookOpen className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Exam:"
-                    value={selectedExam}
-                    onChange={(val) => handleExamChange(val)}
-                    options={visibleExamConfigs.map((ex) => ({
-                      value: ex.id,
-                      label: ex.code || ex.id,
-                    }))}
-                  />
-                </div>
-
-                {/* 3. Subject / Remark Scope Dropdown */}
-                <div className="col-span-2 sm:col-span-1 min-w-0">
-                  <CustomSelect
-                    id="remarks-scope-select"
-                    fullWidth
-                    icon={<Award className="w-3.5 h-3.5 text-slate-400" />}
-                    prefixLabel="Subject:"
-                    value={selectedRemarkScope}
-                    onChange={(val) => setSelectedRemarkScope(val)}
-                    options={[
-                      ...(userRole === 'admin' || isClassTeacherOfSelectedClass
-                        ? [
-                            { value: 'all', label: 'All Remarks' },
-                            { value: 'class_teacher', label: 'Class Teacher Remarks' },
-                          ]
-                        : []),
-                      ...activeSubjects.map((sub) => ({
-                        value: sub.name,
-                        label: sub.name,
-                      })),
-                    ]}
-                  />
-                </div>
-              </div>
-
-              {/* 4. Search Input */}
-              <div className="relative w-full sm:w-64 lg:ml-auto">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search name or roll no..."
-                  className="w-full pl-8 pr-7 py-2 sm:py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
-                />
-                {searchQuery && (
-                  <button
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Remarks Spreadsheet Card with Left & Right Horizontal Scroll Buttons & Drag-to-Scroll Headers */}
-            <div className="bg-white border border-slate-200/80 rounded-xl shadow-xs flex flex-col overflow-hidden relative isolate z-10">
-              {/* Left & Right Horizontal Scroll Paddles: only shown in All Remarks view, transparent when not in use */}
-              {selectedRemarkScope === 'all' && (
-                <div className="fixed top-1/2 -translate-y-1/2 inset-x-0 z-30 pointer-events-none">
-                  <div className="max-w-[1440px] mx-auto w-full px-1.5 sm:px-2 flex items-center justify-between">
-                    <button
-                      type="button"
-                      data-testid="remarks-scroll-left"
-                      aria-label="Scroll remarks table left"
-                      title="Scroll remarks columns left"
-                      onClick={() => scrollHorizontalBy(remarksScrollContainerRef.current, 'left')}
-                      className={`pointer-events-auto w-8 h-8 rounded-full border transition-all duration-200 flex items-center justify-center cursor-pointer active:scale-95 ${
-                        isHorizontalScrollActive
-                          ? 'bg-white border-slate-200/90 text-slate-900 opacity-100 shadow-[0_4px_12px_rgba(15,23,42,0.12)]'
-                          : 'bg-transparent border-slate-300/40 text-slate-500 opacity-30 shadow-none hover:opacity-100 hover:bg-white hover:border-slate-200/90 hover:text-slate-900 hover:shadow-[0_4px_12px_rgba(15,23,42,0.12)] focus-visible:opacity-100 focus-visible:bg-white'
-                      }`}
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="remarks-scroll-right"
-                      aria-label="Scroll remarks table right"
-                      title="Scroll remarks columns right"
-                      onClick={() => scrollHorizontalBy(remarksScrollContainerRef.current, 'right')}
-                      className={`pointer-events-auto w-8 h-8 rounded-full border transition-all duration-200 flex items-center justify-center cursor-pointer active:scale-95 ${
-                        isHorizontalScrollActive
-                          ? 'bg-white border-slate-200/90 text-slate-900 opacity-100 shadow-[0_4px_12px_rgba(15,23,42,0.12)]'
-                          : 'bg-transparent border-slate-300/40 text-slate-500 opacity-30 shadow-none hover:opacity-100 hover:bg-white hover:border-slate-200/90 hover:text-slate-900 hover:shadow-[0_4px_12px_rgba(15,23,42,0.12)] focus-visible:opacity-100 focus-visible:bg-white'
-                      }`}
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div
-                ref={remarksScrollContainerRef}
-                className="overflow-x-auto excel-grid-container relative w-full"
-              >
-                {selectedRemarkScope === 'class_teacher' ? (
-                  /* CLASS TEACHER REMARKS ONLY VIEW */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, remarksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                        <th
-                          onClick={() => toggleSort('rollNo')}
-                          className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Roll</div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort('name')}
-                          className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Student Name</div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort('total')}
-                          className="py-2 px-2 text-center w-[75px] min-w-[75px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors"
-                        >
-                          <div className="text-center font-bold text-slate-800">Total</div>
-                          <div className="text-[10px] font-normal text-slate-400 mt-0.5">
-                            {(processedStudents[0]
-                              ? computedResultsMap.get(processedStudents[0].id)?.totalMax
-                              : computedResults[0]?.totalMax) ??
-                              activeSubjects.reduce((sum, s) => sum + (s.maxMarks || 0), 0)}
-                          </div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort('percentage')}
-                          className="py-2 px-2 text-center w-[75px] min-w-[75px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors"
-                        >
-                          <div className="text-center font-bold text-slate-800">Pct (%)</div>
-                        </th>
-                        <th className="py-2 px-2 text-center w-[65px] min-w-[65px] bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">Grade</div>
-                        </th>
-                        <th className="py-2.5 px-3 text-center w-full min-w-[420px] bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">Class Teacher Remark</div>
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td colSpan={6} className="py-12 text-center text-slate-400 text-sm border-b border-slate-100">
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const result = computedResultsMap.get(student.id);
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const cellKey = `rem-ct-${rowIdx}`;
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => setSelectedStudentId(student.id)}
-                              className={`group/row transition-colors h-10 min-h-10 max-h-10 ${
-                                isSelectedForReport
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              <td
-                                className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 select-none cursor-default ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-bold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                {student.rollNo}
-                              </td>
-                              <td
-                                className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-semibold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedStudentId(student.id);
-                                    setActiveTab('reportcards');
-                                  }}
-                                  className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate w-full cursor-pointer"
-                                >
-                                  <span className="truncate">{student.name}</span>
-                                  {selectedClass === 'all' && (
-                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
-                                      {student.section}
-                                    </span>
-                                  )}
-                                </button>
-                              </td>
-                              <td className="w-[75px] min-w-[75px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 bg-slate-50/60 select-none cursor-default">
-                                {selectedClass === 'all' && isPtExam(selectedExam)
-                                  ? `${result?.totalObtained ?? 0}/${result?.totalMax ?? 120}`
-                                  : result?.totalObtained ?? 0}
-                              </td>
-                              <td className="w-[75px] min-w-[75px] h-10 p-0 text-center font-mono tabular-nums text-xs font-semibold border-b border-l border-slate-200 bg-slate-50/60 select-none cursor-default">
-                                {result ? `${result.percentage.toFixed(2)}%` : '0.00%'}
-                              </td>
-                              <td className="w-[65px] min-w-[65px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-slate-50/60 select-none cursor-default">
-                                {result?.grade ?? 'E2'}
-                              </td>
-                              <td className="h-10 p-0 border-b border-l border-slate-200 bg-white focus-within:ring-2 focus-within:ring-inset focus-within:ring-blue-600 focus-within:z-10">
-                                <div className="flex items-center h-10 w-full">
-                                  <input
-                                    ref={(el) => {
-                                      remarkInputRefs.current[cellKey] = el;
-                                    }}
-                                    type="text"
-                                    readOnly={userRole !== 'admin'}
-                                    aria-label={`Class Teacher Remark for ${student.name}`}
-                                    value={student.customRemarks || ''}
-                                    placeholder={
-                                      userRole === 'admin'
-                                        ? 'Enter class teacher remark...'
-                                        : 'View-only'
-                                    }
-                                    onFocus={(e) => {
-                                      setSelectedStudentId(student.id);
-                                      ensureCellVisible(e.currentTarget);
-                                    }}
-                                    onChange={(e) => {
-                                      if (userRole !== 'admin') return;
-                                      const val = e.target.value;
-                                      pushUndoSnapshot(students);
-                                      const updated = students.map((s) =>
-                                        s.id === student.id ? updateStudentClassRemark(s, val) : s
-                                      );
-                                      setStudents(updated);
-                                      sendInstantMarkDeltas(
-                                        [
-                                          {
-                                            kind: 'student_remark',
-                                            studentId: student.id,
-                                            remark: val,
-                                          },
-                                        ],
-                                        updated
-                                      );
-                                      triggerAutoSync(updated);
-                                    }}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                                        e.preventDefault();
-                                        const nextEl = remarkInputRefs.current[`rem-ct-${rowIdx + 1}`];
-                                        if (nextEl) {
-                                          nextEl.focus({ preventScroll: true });
-                                          ensureCellVisible(nextEl);
-                                        }
-                                      } else if (e.key === 'ArrowUp') {
-                                        e.preventDefault();
-                                        const prevEl = remarkInputRefs.current[`rem-ct-${rowIdx - 1}`];
-                                        if (prevEl) {
-                                          prevEl.focus({ preventScroll: true });
-                                          ensureCellVisible(prevEl);
-                                        }
-                                      }
-                                    }}
-                                    className="flex-1 min-w-0 h-10 px-3 text-left text-xs text-slate-900 placeholder-slate-300 bg-transparent focus:outline-none"
-                                  />
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                ) : selectedRemarkScope !== 'all' ? (
-                  /* SINGLE SUBJECT TEACHER + CLASS TEACHER REMARKS VIEW */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, remarksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                        <th
-                          onClick={() => toggleSort('rollNo')}
-                          className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Roll</div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort('name')}
-                          className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Student Name</div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort(selectedRemarkScope)}
-                          className="py-2 px-2 text-center w-[80px] min-w-[80px] bg-slate-50 border-b border-l border-slate-200 hover:bg-slate-100 transition-colors"
-                        >
-                          <div className="text-center font-bold text-slate-800">{getSubjectHeaderLabel(selectedRemarkScope)}</div>
-                          <div className="text-[10px] font-normal text-slate-400 mt-0.5">
-                            {activeSubjects.find((s) => s.name === selectedRemarkScope)?.maxMarks ?? 100}
-                          </div>
-                        </th>
-                        <th className="py-2 px-2 text-center w-[65px] min-w-[65px] bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">Grade</div>
-                        </th>
-                        <th className="py-2.5 px-3 text-center w-full bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">{getSubjectHeaderLabel(selectedRemarkScope)} Remark</div>
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td colSpan={5} className="py-12 text-center text-slate-400 text-sm border-b border-slate-100">
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const markVal = student.marks[selectedRemarkScope];
-                          const numMark = typeof markVal === 'number' ? markVal : 0;
-                          const subMax =
-                            activeSubjects.find((s) => s.name === selectedRemarkScope)?.maxMarks || 100;
-                          const subGrade =
-                            markVal === 'AB'
-                              ? 'E2'
-                              : markVal !== null && markVal !== undefined
-                              ? computeGrade((numMark / subMax) * 100)
-                              : '-';
-                          const subCellKey = `rem-sub-${rowIdx}-${selectedRemarkScope}`;
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => setSelectedStudentId(student.id)}
-                              className={`group/row transition-colors h-10 min-h-10 max-h-10 ${
-                                isSelectedForReport
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              <td
-                                className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 select-none cursor-default ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-bold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                {student.rollNo}
-                              </td>
-                              <td
-                                className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-semibold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedStudentId(student.id);
-                                    setActiveTab('reportcards');
-                                  }}
-                                  className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate w-full cursor-pointer"
-                                >
-                                  <span className="truncate">{student.name}</span>
-                                  {selectedClass === 'all' && (
-                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
-                                      {student.section}
-                                    </span>
-                                  )}
-                                </button>
-                              </td>
-                              <td className="w-[80px] min-w-[80px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-slate-50/60 select-none cursor-default">
-                                {markVal === null || markVal === undefined ? '-' : markVal}
-                              </td>
-                              <td className="w-[65px] min-w-[65px] h-10 p-0 text-center font-mono tabular-nums text-xs font-bold border-b border-l border-slate-200 bg-slate-50/60 select-none cursor-default">
-                                {subGrade}
-                              </td>
-                              <td className="h-10 p-0 border-b border-l border-slate-200 bg-white focus-within:ring-2 focus-within:ring-inset focus-within:ring-blue-600 focus-within:z-10">
-                                <div className="flex items-center h-10 w-full">
-                                  <input
-                                    ref={(el) => {
-                                      remarkInputRefs.current[subCellKey] = el;
-                                    }}
-                                    type="text"
-                                    readOnly={
-                                      !canUserEditSubjectInClass(
-                                        student.section,
-                                        selectedRemarkScope,
-                                        userRole,
-                                        teacherProfile
-                                      )
-                                    }
-                                    aria-label={`${selectedRemarkScope} Teacher Remark for ${student.name}`}
-                                    value={student.subjectRemarks?.[selectedRemarkScope] ?? ''}
-                                    placeholder={
-                                      canUserEditSubjectInClass(
-                                        student.section,
-                                        selectedRemarkScope,
-                                        userRole,
-                                        teacherProfile
-                                      )
-                                        ? `Enter ${selectedRemarkScope} remark...`
-                                        : 'View-only'
-                                    }
-                                    onFocus={(e) => {
-                                      setSelectedStudentId(student.id);
-                                      ensureCellVisible(e.currentTarget);
-                                    }}
-                                    onChange={(e) => {
-                                      if (
-                                        !canUserEditSubjectInClass(
-                                          student.section,
-                                          selectedRemarkScope,
-                                          userRole,
-                                          teacherProfile
-                                        )
-                                      ) {
-                                        return;
-                                      }
-                                      const val = e.target.value;
-                                      pushUndoSnapshot(students);
-                                      const updated = students.map((s) =>
-                                        s.id === student.id
-                                          ? updateStudentSubjectRemark(s, selectedRemarkScope, val)
-                                          : s
-                                      );
-                                      setStudents(updated);
-                                      sendInstantMarkDeltas(
-                                        [
-                                          {
-                                            kind: 'student_remark',
-                                            studentId: student.id,
-                                            subject: selectedRemarkScope,
-                                            remark: val,
-                                          },
-                                        ],
-                                        updated
-                                      );
-                                      triggerAutoSync(updated);
-                                    }}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                                        e.preventDefault();
-                                        const nextEl =
-                                          remarkInputRefs.current[
-                                            `rem-sub-${rowIdx + 1}-${selectedRemarkScope}`
-                                          ];
-                                        if (nextEl) {
-                                          nextEl.focus({ preventScroll: true });
-                                          ensureCellVisible(nextEl);
-                                        }
-                                      } else if (e.key === 'ArrowUp') {
-                                        e.preventDefault();
-                                        const prevEl =
-                                          remarkInputRefs.current[
-                                            `rem-sub-${rowIdx - 1}-${selectedRemarkScope}`
-                                          ];
-                                        if (prevEl) {
-                                          prevEl.focus({ preventScroll: true });
-                                          ensureCellVisible(prevEl);
-                                        }
-                                      }
-                                    }}
-                                    className="flex-1 min-w-0 h-10 px-3 text-left text-xs text-slate-900 placeholder-slate-300 bg-transparent focus:outline-none"
-                                  />
-                                </div>
-                              </td>
-                             </tr>
-                           );
-                         })
-                      )}
-                    </tbody>
-                  </table>
-                ) : (
-                  /* ALL REMARKS CONSOLIDATED LEDGER (Class Teacher + All 7 Subjects) */
-                  <table className="w-full text-center text-xs border-separate border-spacing-0">
-                    <thead
-                      onMouseDown={(e) => handleHeaderDragStart(e, remarksScrollContainerRef.current)}
-                      title="Click and drag header to scroll horizontally"
-                      className={isHeaderDragging ? 'cursor-grabbing select-none' : 'cursor-grab select-none'}
-                    >
-                      <tr className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold uppercase tracking-wider text-[11px] select-none h-11">
-                        <th
-                          onClick={() => toggleSort('rollNo')}
-                          className="sticky left-0 z-30 bg-slate-50 py-2.5 px-1 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Roll</div>
-                        </th>
-                        <th
-                          onClick={() => toggleSort('name')}
-                          className="sticky left-[40px] sm:left-[48px] z-30 bg-slate-50 py-2.5 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] text-center hover:bg-slate-100 transition-colors border-b border-r border-slate-200"
-                        >
-                          <div className="text-center font-bold">Student Name</div>
-                        </th>
-                        <th className="py-2.5 px-3 text-center min-w-[340px] bg-slate-50 border-b border-l border-slate-200">
-                          <div className="text-center font-bold text-slate-800">Class Teacher Remark</div>
-                        </th>
-                        {activeSubjects.map((sub) => (
-                          <th
-                            key={sub.name}
-                            className="py-2.5 px-3 text-center min-w-[310px] bg-slate-50 border-b border-l border-slate-200"
-                          >
-                            <div className="text-center font-bold text-slate-800">{getSubjectHeaderLabel(sub.name)} Remark</div>
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {paginatedStudents.length === 0 ? (
-                        <tr>
-                          <td colSpan={activeSubjects.length + 3} className="py-12 text-center text-slate-400 text-sm border-b border-slate-100">
-                            No students matching your search criteria.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedStudents.map((student, rowIdx) => {
-                          const isSelectedForReport = student.id === selectedStudentId;
-                          const ctCellKey = `rem-all-ct-${rowIdx}`;
-
-                          return (
-                            <tr
-                              key={student.id}
-                              onClick={() => setSelectedStudentId(student.id)}
-                              className={`group/row transition-colors h-10 min-h-10 max-h-10 ${
-                                isSelectedForReport
-                                  ? 'bg-blue-50/70 text-slate-900'
-                                  : 'hover:bg-slate-100/70 text-slate-800'
-                              }`}
-                            >
-                              <td
-                                className={`sticky left-0 z-10 h-10 p-0 text-center font-mono text-xs text-slate-700 w-10 min-w-[40px] max-w-[40px] sm:w-12 sm:min-w-[48px] sm:max-w-[48px] border-b border-r border-slate-200 select-none cursor-default ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-bold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                {student.rollNo}
-                              </td>
-                              <td
-                                className={`sticky left-[40px] sm:left-[48px] z-10 h-10 px-2 sm:px-3 w-[124px] min-w-[124px] max-w-[132px] sm:w-[190px] sm:min-w-[190px] sm:max-w-[210px] border-b border-r border-slate-200 ${
-                                  isSelectedForReport
-                                    ? 'bg-blue-100 font-semibold text-blue-950'
-                                    : 'bg-white group-hover/row:bg-slate-100'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedStudentId(student.id);
-                                    setActiveTab('reportcards');
-                                  }}
-                                  className="font-medium text-slate-900 hover:text-blue-600 transition-colors text-left flex items-center gap-1 truncate w-full cursor-pointer"
-                                >
-                                  <span className="truncate">{student.name}</span>
-                                  {selectedClass === 'all' && (
-                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
-                                      {student.section}
-                                    </span>
-                                  )}
-                                </button>
-                              </td>
-                              {/* Class Teacher Remark Cell */}
-                              <td className="min-w-[340px] h-10 p-0 border-b border-l border-slate-200 bg-white focus-within:ring-2 focus-within:ring-inset focus-within:ring-blue-600 focus-within:z-10">
-                                <input
-                                  ref={(el) => {
-                                    remarkInputRefs.current[ctCellKey] = el;
-                                  }}
-                                  type="text"
-                                  readOnly={userRole !== 'admin'}
-                                  aria-label={`Class Teacher Remark for ${student.name}`}
-                                  value={student.customRemarks || ''}
-                                  placeholder={
-                                    userRole === 'admin' ? 'Class teacher remark...' : 'View-only'
-                                  }
-                                  onFocus={(e) => {
-                                    setSelectedStudentId(student.id);
-                                    ensureCellVisible(e.currentTarget);
-                                  }}
-                                  onChange={(e) => {
-                                    if (userRole !== 'admin') return;
-                                    const val = e.target.value;
-                                    pushUndoSnapshot(students);
-                                    const updated = students.map((s) =>
-                                      s.id === student.id ? updateStudentClassRemark(s, val) : s
-                                    );
-                                    setStudents(updated);
-                                    sendInstantMarkDeltas(
-                                      [
-                                        {
-                                          kind: 'student_remark',
-                                          studentId: student.id,
-                                          remark: val,
-                                        },
-                                      ],
-                                      updated
-                                    );
-                                    triggerAutoSync(updated);
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                                      e.preventDefault();
-                                      const nextEl = remarkInputRefs.current[`rem-all-ct-${rowIdx + 1}`];
-                                      if (nextEl) {
-                                        nextEl.focus({ preventScroll: true });
-                                        ensureCellVisible(nextEl);
-                                      }
-                                    } else if (e.key === 'ArrowUp') {
-                                      e.preventDefault();
-                                      const prevEl = remarkInputRefs.current[`rem-all-ct-${rowIdx - 1}`];
-                                      if (prevEl) {
-                                        prevEl.focus({ preventScroll: true });
-                                        ensureCellVisible(prevEl);
-                                      }
-                                    } else if (
-                                      e.key === 'ArrowRight' &&
-                                      e.currentTarget.selectionStart === e.currentTarget.value.length &&
-                                      activeSubjects[0]
-                                    ) {
-                                      e.preventDefault();
-                                      const rightEl =
-                                        remarkInputRefs.current[`rem-all-${rowIdx}-${activeSubjects[0].name}`];
-                                      if (rightEl) {
-                                        rightEl.focus({ preventScroll: true });
-                                        ensureCellVisible(rightEl);
-                                      }
-                                    }
-                                  }}
-                                  className="w-full h-10 px-2.5 text-left text-xs text-slate-900 placeholder-slate-300 bg-transparent focus:outline-none"
-                                />
-                              </td>
-                              {/* 7 Subject Teacher Remark Cells */}
-                              {activeSubjects.map((sub, subIdx) => {
-                                const subKey = `rem-all-${rowIdx}-${sub.name}`;
-                                const markVal = student.marks[sub.name];
-                                const canEditSubRem = canUserEditSubjectInClass(
-                                  student.section,
-                                  sub.name,
-                                  userRole,
-                                  teacherProfile
-                                );
-                                return (
-                                  <td
-                                    key={sub.name}
-                                    className="min-w-[310px] h-10 p-0 border-b border-l border-slate-200 bg-white focus-within:ring-2 focus-within:ring-inset focus-within:ring-blue-600 focus-within:z-10"
-                                  >
-                                    <div className="flex items-center h-10 w-full">
-                                      <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] font-semibold text-slate-600 shrink-0 select-none">
-                                        {markVal ?? '-'}
-                                      </span>
-                                      <input
-                                        ref={(el) => {
-                                          remarkInputRefs.current[subKey] = el;
-                                        }}
-                                        type="text"
-                                        readOnly={!canEditSubRem}
-                                        aria-label={`${sub.name} Teacher Remark for ${student.name}`}
-                                        value={student.subjectRemarks?.[sub.name] ?? ''}
-                                        placeholder={
-                                          canEditSubRem
-                                            ? `${getSubjectHeaderLabel(sub.name)} remark...`
-                                            : 'View-only'
-                                        }
-                                        onFocus={(e) => {
-                                          setSelectedStudentId(student.id);
-                                          ensureCellVisible(e.currentTarget);
-                                        }}
-                                        onChange={(e) => {
-                                          if (!canEditSubRem) return;
-                                          const val = e.target.value;
-                                          pushUndoSnapshot(students);
-                                          const updated = students.map((s) =>
-                                            s.id === student.id
-                                              ? updateStudentSubjectRemark(s, sub.name, val)
-                                              : s
-                                          );
-                                          setStudents(updated);
-                                          sendInstantMarkDeltas(
-                                            [
-                                              {
-                                                kind: 'student_remark',
-                                                studentId: student.id,
-                                                subject: sub.name,
-                                                remark: val,
-                                              },
-                                            ],
-                                            updated
-                                          );
-                                          triggerAutoSync(updated);
-                                        }}
-                                        onKeyDown={(e) => {
-                                          if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                                            e.preventDefault();
-                                            const nextEl =
-                                              remarkInputRefs.current[`rem-all-${rowIdx + 1}-${sub.name}`];
-                                            if (nextEl) {
-                                              nextEl.focus({ preventScroll: true });
-                                              ensureCellVisible(nextEl);
-                                            }
-                                          } else if (e.key === 'ArrowUp') {
-                                            e.preventDefault();
-                                            const prevEl =
-                                              remarkInputRefs.current[`rem-all-${rowIdx - 1}-${sub.name}`];
-                                            if (prevEl) {
-                                              prevEl.focus({ preventScroll: true });
-                                              ensureCellVisible(prevEl);
-                                            }
-                                          } else if (
-                                            e.key === 'ArrowLeft' &&
-                                            e.currentTarget.selectionStart === 0
-                                          ) {
-                                            e.preventDefault();
-                                            const leftEl =
-                                              subIdx === 0
-                                                ? remarkInputRefs.current[`rem-all-ct-${rowIdx}`]
-                                                : remarkInputRefs.current[
-                                                    `rem-all-${rowIdx}-${activeSubjects[subIdx - 1].name}`
-                                                  ];
-                                            if (leftEl) {
-                                              leftEl.focus({ preventScroll: true });
-                                              ensureCellVisible(leftEl);
-                                            }
-                                          } else if (
-                                            e.key === 'ArrowRight' &&
-                                            e.currentTarget.selectionStart === e.currentTarget.value.length &&
-                                            subIdx < activeSubjects.length - 1
-                                          ) {
-                                            e.preventDefault();
-                                            const rightEl =
-                                              remarkInputRefs.current[
-                                                `rem-all-${rowIdx}-${activeSubjects[subIdx + 1].name}`
-                                              ];
-                                            if (rightEl) {
-                                              rightEl.focus({ preventScroll: true });
-                                              ensureCellVisible(rightEl);
-                                            }
-                                          }
-                                        }}
-                                        className="flex-1 h-10 px-2 text-left text-xs text-slate-900 placeholder-slate-300 bg-transparent focus:outline-none"
-                                      />
-                                    </div>
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-            </div>
-          </div>
+          <AppSelfHealingBoundary
+            scope="tab-remarks"
+            moduleLabel={isSpecialistTeacher ? 'Page 3 Co-Scholastic Remarks' : 'Teacher Remarks'}
+            inline
+            onSwitchSafeView={() => setActiveTab(isSpecialistTeacher ? 'remarks' : 'spreadsheet')}
+          >
+            <RemarksTabPanel
+              userRole={userRole}
+              teacherProfile={teacherProfile}
+              isSpecialistTeacher={isSpecialistTeacher}
+              isCurrentExamEditable={isCurrentCoScholasticExamEditable}
+              selectedExam={selectedExam}
+              liveExamId={liveExamId}
+              liveCoScholasticExamIds={liveCoScholasticExamIds}
+              examConfigs={examConfigs}
+              visibleExamConfigs={visibleExamConfigs}
+              selectedClass={selectedClass}
+              visibleClassSections={visibleClassSections}
+              classCounts={classCounts}
+              classes={classes}
+              studentsTotalCount={students.length}
+              selectedRemarkScope={selectedRemarkScope}
+              isClassTeacherOfSelectedClass={isClassTeacherOfSelectedClass}
+              activeSubjects={activeSubjects}
+              editableSubjectsInSelectedClass={editableSubjectsInSelectedClass}
+              searchQuery={searchQuery}
+              processedStudents={processedStudents}
+              paginatedStudents={paginatedStudents}
+              computedResults={computedResults}
+              computedResultsMap={computedResultsMap}
+              selectedStudentId={selectedStudentId}
+              pageSize={pageSize}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              isHeaderDragging={isHeaderDragging}
+              isRemarkPresetsModalOpen={isRemarkPresetsModalOpen}
+              customRemarkPresets={customRemarkPresets}
+              remarksScrollContainerRef={remarksScrollContainerRef}
+              remarkInputRefs={remarkInputRefs}
+              getClassGradeLabel={getClassGradeLabel}
+              getTeacherVisibleSubjectsForExamAndSection={getTeacherVisibleSubjectsForExamAndSection}
+              onSelectClass={(val) => {
+                if (!isStorageReadyRef.current) {
+                  userPickedClassBeforeReadyRef.current = val;
+                }
+                setSelectedClass(val);
+                setExportClass(val);
+                setCurrentPage(1);
+              }}
+              onSelectExam={handleExamChange}
+              onSelectRemarkScope={setSelectedRemarkScope}
+              onSearchChange={setSearchQuery}
+              onToggleSort={toggleSort}
+              onHeaderDragStart={handleHeaderDragStart}
+              onSelectStudent={setSelectedStudentId}
+              onOpenReportCard={(studentId) => {
+                if (isSpecialistTeacher) return;
+                setSelectedStudentId(studentId);
+                setActiveTab('reportcards', { studentId });
+              }}
+              onEnsureCellVisible={ensureCellVisible}
+              onCommitRemarkEdit={commitRemarkEdit}
+              onCommitCoScholasticEdit={commitCoScholasticEdit}
+              onSetRemarkPresetsModalOpen={setIsRemarkPresetsModalOpen}
+              onSaveRemarkPreset={handleSaveRemarkPreset}
+              onDeleteRemarkPreset={handleDeleteRemarkPreset}
+              onSetPageSize={setPageSize}
+              onSetCurrentPage={setCurrentPage}
+            />
+          </AppSelfHealingBoundary>
         )}
 
         {/* ========================================================
             VIEW 2: REPORT CARD GENERATION (Official Luxury Certificate)
            ======================================================== */}
         {effectiveActiveTab === 'reportcards' && (
-          <div className="flex-1 flex flex-col gap-4">
-            {/* Page Header Strip */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-                  Student Report Cards
-                </h1>
-                <p className="text-xs text-slate-500 mt-0.5 font-normal">
-                  Preview each student&apos;s report card before printing, or download PDFs for a single student, a whole class, or the entire school.
-                </p>
-              </div>
-
-              {/* Actions & Zoom Controls */}
-              {canViewFullReportCards && (
-                <div className="flex items-center flex-wrap lg:flex-nowrap gap-1.5 shrink-0">
-                  {/* Zoom Buttons */}
-                  <div className="hidden md:flex items-center bg-slate-100/90 p-0.5 rounded-lg border border-slate-200/60 text-xs shrink-0">
-                    <button
-                      onClick={() => setReportZoom('80%')}
-                      className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                        reportZoom === '80%' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      80%
-                    </button>
-                    <button
-                      onClick={() => setReportZoom('90%')}
-                      className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                        reportZoom === '90%' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      90%
-                    </button>
-                    <button
-                      onClick={() => setReportZoom('100%')}
-                      className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                        reportZoom === '100%' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      100%
-                    </button>
-                  </div>
-
-                  <button
-                    onClick={() => window.print()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Printer className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Print</span>
-                  </button>
-                  <button
-                    onClick={handleDownloadPDF}
-                    disabled={isExporting}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Single PDF</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      const filteredResults = computedResults
-                        .filter((r) => {
-                          if (userRole === 'teacher' && !isClassTeacherForSection(r.student.section, 'teacher', teacherProfile)) {
-                            return false;
-                          }
-                          return selectedClass === 'all' ? true : r.student.section === selectedClass;
-                        })
-                        .sort((a, b) => (parseInt(a.student.rollNo, 10) || 0) - (parseInt(b.student.rollNo, 10) || 0));
-                      if (filteredResults.length === 0) {
-                        showToast('No accessible report cards in this class.');
-                        return;
-                      }
-                      setIsExporting(true);
-                      showToast(`Generating Class PDF for ${filteredResults.length} student report cards...`);
-                      setTimeout(() => {
-                        downloadAllReportCardsSinglePDF(
-                          { ...SVA_EXAM_INFO, examName: currentExamConfig.name, examCode: selectedExam },
-                          filteredResults,
-                          `Class_PDF_${selectedClass === 'all' ? 'AllClasses' : selectedClass}_${selectedExam}`
-                        );
-                        setIsExporting(false);
-                        showToast(`Downloaded Class PDF for ${filteredResults.length} students!`);
-                      }, 100);
-                    }}
-                    disabled={isExporting}
-                    title="Download all student report cards in ONE multi-page PDF document for current class division"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Class PDF</span>
-                  </button>
-                  {userRole === 'admin' && (
-                    <button
-                      onClick={() => {
-                        setIsExporting(true);
-                        showToast(`Generating School PDF for all ${computedResults.length} student report cards...`);
-                        setTimeout(() => {
-                          downloadAllReportCardsSinglePDF(
-                            { ...SVA_EXAM_INFO, examName: currentExamConfig.name, examCode: selectedExam },
-                            computedResults,
-                            `SVA_School_All_Report_Cards_${selectedExam}.pdf`
-                          );
-                          setIsExporting(false);
-                          showToast('Downloaded School PDF for all students!');
-                        }, 100);
-                      }}
-                      disabled={isExporting}
-                      title={`Download report cards for all ${computedResults.length} students across all classes in 1 combined multi-page PDF`}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <Printer className="w-3.5 h-3.5 text-slate-500" />
-                      <span>{isExporting ? 'Compiling...' : 'School PDF'}</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={() => handleDownloadClassZip(false)}
-                    disabled={isExporting}
-                    title="Download report cards as individual PDFs in a ZIP archive"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Archive className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Download ZIP</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Two-Column Studio Layout */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-              {/* Left Column: Exam & Class Filter, Student Selector (3 columns) */}
-              <div className="lg:col-span-3 flex flex-col gap-4">
-                {/* Exam, Class & Student Selector Card */}
-                <div className="bg-white border border-slate-200/80 rounded-xl shadow-2xs p-3.5 flex flex-col gap-3">
-                  {/* Exam Selector Dropdown */}
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-500 uppercase tracking-wide block mb-1">
-                      Select Examination:
-                    </label>
-                    <CustomSelect
-                      id="reportcard-exam-select"
-                      fullWidth
-                      icon={<BookOpen className="w-3.5 h-3.5 text-slate-400" />}
-                      prefixLabel="Exam:"
-                      value={selectedExam}
-                      onChange={(val) => handleExamChange(val)}
-                      options={visibleExamConfigs.map((ex) => ({
-                        value: ex.id,
-                        label: ex.code || ex.id,
-                      }))}
-                    />
-                  </div>
-
-                  {/* Class Filter Dropdown */}
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-500 uppercase tracking-wide block mb-1">
-                      Filter by Class ({visibleClassSections.length} Classes):
-                    </label>
-                    <CustomSelect
-                      id="reportcard-class-select"
-                      fullWidth
-                      icon={<Layers className="w-3.5 h-3.5 text-slate-400" />}
-                      prefixLabel="Class:"
-                      value={selectedClass}
-                      onChange={(val) => {
-                        if (!isStorageReadyRef.current) {
-                          userPickedClassBeforeReadyRef.current = val;
-                        }
-                        setSelectedClass(val);
-                        setExportClass(val);
-                        if (
-                          userRole === 'teacher' &&
-                          val !== 'all' &&
-                          getTeacherVisibleSubjectsForExamAndSection(selectedExam, val).length === 0
-                        ) {
-                          const fallbackExam = visibleExamConfigs.find(
-                            (ex) => getTeacherVisibleSubjectsForExamAndSection(ex.id, val).length > 0
-                          );
-                          if (fallbackExam && fallbackExam.id !== selectedExam) {
-                            handleExamChange(fallbackExam.id);
-                          }
-                        }
-                      }}
-                      options={[
-                        ...(userRole === 'admin'
-                          ? [{ value: 'all', label: `All Classes (${students.length} Students)` }]
-                          : []),
-                        ...visibleClassSections.map((cls) => ({
-                          value: cls,
-                          label: `${getClassGradeLabel(cls)} (${classCounts[cls] || 0} Students)`,
-                        })),
-                      ]}
-                    />
-                  </div>
-
-                  {/* Student Search */}
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Filter student..."
-                      className="w-full pl-8 pr-7 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-1 focus:ring-slate-900"
-                    />
-                    {searchQuery && (
-                      <button
-                        onClick={() => setSearchQuery('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between pt-1 border-t border-slate-100">
-                    <span className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
-                      Select Student ({processedStudents.length})
-                    </span>
-                    <button
-                      onClick={() => setActiveTab('spreadsheet')}
-                      className="text-xs text-blue-600 hover:underline cursor-pointer"
-                    >
-                      Edit marks →
-                    </button>
-                  </div>
-
-                  {/* Student List - Strictly Roll Number Wise */}
-                  <div className="space-y-1 max-h-[210px] lg:max-h-[380px] overflow-y-auto pr-1">
-                    {[...processedStudents]
-                      .sort((a, b) => (parseInt(a.rollNo, 10) || 0) - (parseInt(b.rollNo, 10) || 0))
-                      .map((stu) => {
-                        const res = computedResultsMap.get(stu.id);
-                        const isSelected = stu.id === selectedStudentId;
-
-                        return (
-                          <button
-                            key={stu.id}
-                            onClick={() => setSelectedStudentId(stu.id)}
-                            className={`w-full text-left p-2 rounded-lg text-xs transition-colors flex items-center justify-between cursor-pointer ${
-                              isSelected
-                                ? 'bg-blue-50 text-slate-900 font-semibold border border-blue-200/80 shadow-2xs'
-                                : 'hover:bg-slate-100 text-slate-800 border border-transparent'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2 truncate">
-                              <span
-                                className={`w-5 h-5 rounded flex items-center justify-center font-mono text-[10px] shrink-0 ${
-                                  isSelected
-                                    ? 'bg-blue-600 text-white'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}
-                              >
-                                {stu.rollNo}
-                              </span>
-                              <div className="truncate font-medium">{stu.name}</div>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-[10px] opacity-70">
-                                {getClassGradeLabel(stu.section)}
-                              </span>
-                              {canViewFullReportCards && (
-                                <>
-                                  <span
-                                    className={`font-mono tabular-nums text-[11px] ${
-                                      isSelected ? 'text-blue-700 font-semibold' : 'text-slate-500'
-                                    }`}
-                                  >
-                                    {res ? `${res.percentage.toFixed(2)}%` : '-'}
-                                  </span>
-                                  <span
-                                    className={`font-semibold font-mono text-[11px] ${
-                                      isSelected ? 'text-emerald-700' : 'text-emerald-700'
-                                    }`}
-                                  >
-                                    {res?.grade ?? ''}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                  </div>
-
-                  {/* Keyboard hint */}
-                  <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-100 text-center">
-                    Use <kbd className="px-1 py-0.5 bg-slate-100 rounded text-slate-600 font-mono">[</kbd> and <kbd className="px-1 py-0.5 bg-slate-100 rounded text-slate-600 font-mono">]</kbd> keys to cycle through students
-                  </div>
-                </div>
-
-              </div>
-
-              {/* Right Column: Report Card Preview (9 columns) */}
-              <div className="lg:col-span-9 w-full min-w-0 flex flex-col items-center">
-                {!canViewFullReportCards ? (
-                  <div
-                    data-testid="report-card-restricted-notice"
-                    className="w-full max-w-[640px] bg-white border border-slate-200/80 rounded-2xl shadow-2xs p-8 text-center flex flex-col items-center gap-3 mt-4"
-                  >
-                    <div className="w-11 h-11 rounded-full bg-amber-50 border border-amber-200/80 flex items-center justify-center text-amber-700">
-                      <FileText className="w-5 h-5" />
-                    </div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      Class Teacher Access Only
-                    </h2>
-                    <p className="text-xs text-slate-600 max-w-md leading-relaxed">
-                      Full multi-subject report cards contain marks from all subjects and are visible only to Admins or the assigned Class Teacher of that division.
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                      {userRole === 'teacher' && teacherProfile?.classTeacherOf && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedClass(teacherProfile.classTeacherOf!);
-                            setExportClass(teacherProfile.classTeacherOf!);
-                            setCurrentPage(1);
-                          }}
-                          className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors cursor-pointer"
-                        >
-                          Switch to {getClassGradeLabel(teacherProfile.classTeacherOf)}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('spreadsheet')}
-                        className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
-                      >
-                        Go to Marks Entry
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                {/* Navigation Bar Above Report Card */}
-                <div className="w-full max-w-[794px] flex items-center justify-between pb-3 text-xs text-slate-500 gap-2">
-                  <button
-                    onClick={handlePrevStudent}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 transition-colors shrink-0"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                    <span>Previous</span>
-                  </button>
-                  <span className="text-slate-700 font-medium text-center truncate">
-                    Student {currentStudentIndex + 1} of {processedStudents.length} ({activeStudentResult?.student.section}) · {selectedExam}
-                  </span>
-                  <button
-                    onClick={handleNextStudent}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 transition-colors shrink-0"
-                  >
-                    <span>Next</span>
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {activeStudentResult && isPtExam(selectedExam) ? (() => {
-                  const ptProfile = getStudentPtProfile(activeStudentResult.student);
-                  const includeCsInPt = hasCsInPtExam(
-                    activeStudentResult.student.section || activeStudentResult.student.class
-                  );
-                  const ptSubjects = activeStudentResult.subjectDetails.filter((d) => {
-                    if (includeCsInPt) return true;
-                    const lower = d.name.trim().toLowerCase();
-                    return lower !== 'computer science' && lower !== 'cs';
-                  });
-                  const ptHeading = getPtExamHeading(selectedExam);
-                  const ptPctStr = formatPtPercentage(
-                    activeStudentResult.totalObtained,
-                    activeStudentResult.totalMax
-                  );
-                  const hasAnyPtMarks = activeStudentResult.subjectDetails.some(
-                    (s) => s.obtained !== null && s.obtained !== undefined
-                  );
-                  const ctRemark =
-                    activeStudentResult.student.customRemarks &&
-                    activeStudentResult.student.customRemarks.trim().length > 0
-                      ? activeStudentResult.student.customRemarks.trim()
-                      : hasAnyPtMarks
-                      ? getDefaultClassTeacherRemark(
-                          activeStudentResult.percentage,
-                          activeStudentResult.status
-                        )
-                      : '';
-
-                  return (
-                    <div className="w-full overflow-x-auto pb-2">
-                      <div
-                        style={{
-                          transform:
-                            reportZoom === '80%'
-                              ? 'scale(0.8)'
-                              : reportZoom === '90%'
-                              ? 'scale(0.9)'
-                              : 'scale(1)',
-                          transformOrigin: 'top center',
-                          transition: 'transform 0.2s ease',
-                          fontFamily: "'Aptos', 'Calibri', 'Segoe UI', sans-serif",
-                        }}
-                        id="report-card-print-area"
-                        className="printable-report-card w-full max-w-[794px] mx-auto flex flex-col gap-6 font-aptos text-black"
-                      >
-                      {/* =========================================================
-                          PAGE 1: EXACT PT REPORT CARD (MATCHING SAMPLE PDF)
-                         ========================================================= */}
-                      <div
-                        data-testid="pt-report-card-page-1"
-                        className="a4-report-card-sheet w-full bg-white border border-slate-300 shadow-xl px-4 sm:px-12 pt-6 sm:pt-8 pb-10 sm:pb-14 text-black font-aptos"
-                        style={{ minHeight: '1040px' }}
-                      >
-                        {/* Header with Crest on Left and School Identity Centered */}
-                        <div className="relative pb-2.5 border-b-[1.5px] border-black text-center">
-                          <div className="hidden sm:block absolute left-4 top-0.5">
-                            <Image
-                              src={SCHOOL_LOGO_SRC}
-                              alt="Saraswati Vidya Academy Crest"
-                              width={68}
-                              height={68}
-                              className="w-[54px] h-[54px] object-contain"
-                              priority
-                            />
-                          </div>
-                          <div className="sm:pl-10">
-                            <h2
-                              data-testid="pt-school-name-heading"
-                              className="font-rockwell-eb text-xl sm:text-[33.5px] leading-[1.12] tracking-normal text-[#27457B] sm:whitespace-nowrap"
-                              style={{
-                                fontFamily: "'Rockwell Extra Bold', 'Rockwell', Georgia, serif",
-                                fontWeight: 800,
-                                fontSynthesis: 'none',
-                              }}
-                            >
-                              {SVA_EXAM_INFO.schoolName}
-                            </h2>
-                            <p
-                              className="text-[11.25px] font-bold text-black mt-0.5 leading-snug"
-                              style={{
-                                fontFamily: "'Montserrat', 'Aptos', 'Calibri', sans-serif",
-                                fontWeight: 700,
-                              }}
-                            >
-                              CBSE Affiliation No. {SVA_EXAM_INFO.affiliationNo}, School Code. {SVA_EXAM_INFO.schoolCode}, UDISE No. {SVA_EXAM_INFO.udiseNo}
-                            </p>
-                            <p
-                              className="text-[14.5px] font-normal text-black leading-snug"
-                              style={{
-                                fontFamily: "'Calibri', 'Aptos', sans-serif",
-                              }}
-                            >
-                              Address: {SVA_EXAM_INFO.schoolAddress}
-                            </p>
-                            <p
-                              className="text-[14.5px] font-normal text-black leading-snug"
-                              style={{
-                                fontFamily: "'Calibri', 'Aptos', sans-serif",
-                              }}
-                            >
-                              Email Id:{' '}
-                              <a
-                                href={`mailto:${SVA_EXAM_INFO.schoolEmail}`}
-                                className="text-[#0000FF] underline"
-                              >
-                                {SVA_EXAM_INFO.schoolEmail}
-                              </a>
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* REPORT CARD BODY BELOW HEADER: APTOS 11PT (14.5PX) */}
-                        <div
-                          data-testid="pt-report-card-body"
-                          className="font-aptos text-[14.5px] text-black"
-                          style={{
-                            fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                            fontSize: '14.5px',
-                            fontWeight: 400,
-                            WebkitTextStroke: '0.35px currentColor',
-                          }}
-                        >
-                          {/* REPORT CARD & PERIODIC TEST - X Titles */}
-                          <div className="text-center mt-2.5 mb-2.5">
-                            <div className="text-[15px] font-bold font-aptos uppercase tracking-normal text-black leading-snug">
-                              REPORT CARD
-                            </div>
-                            <div
-                              data-testid="pt-report-card-heading"
-                              className="text-[20px] font-bold font-aptos uppercase tracking-normal text-black leading-snug mt-0.5"
-                            >
-                              {ptHeading}
-                            </div>
-                          </div>
-
-                          {/* Table 1: Student Particulars Box (10-column double-bordered framed table) */}
-                          <table
-                            data-testid="pt-student-particulars-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black mb-5"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '11.5%' }} />
-                              <col style={{ width: '14.0%' }} />
-                              <col style={{ width: '15.0%' }} />
-                              <col style={{ width: '3.0%' }} />
-                              <col style={{ width: '11.0%' }} />
-                              <col style={{ width: '8.0%' }} />
-                              <col style={{ width: '7.0%' }} />
-                              <col style={{ width: '6.0%' }} />
-                              <col style={{ width: '8.0%' }} />
-                              <col style={{ width: '16.5%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  Roll No.
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left">
-                                  {ptProfile.rollNoDisplay}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Class &amp; Section:
-                                </td>
-                                <td
-                                  colSpan={3}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  {ptProfile.classSectionDisplay}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  DOB:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {ptProfile.dobDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Name of the Student:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {activeStudentResult.student.name}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Father’s Name:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {ptProfile.fatherNameDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Mother’s Name:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {ptProfile.motherNameDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  House:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {ptProfile.house}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Height:
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  {ptProfile.height}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Weight:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {ptProfile.weight}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Attendance:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {ptProfile.attendance}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-
-                          {/* Table 2: Subject Marks Table (6 subjects for Classes 6-8; 7 subjects with CS for Class 9) */}
-                          <table
-                            data-testid="pt-subjects-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black mb-8"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '11.5%' }} />
-                              <col style={{ width: '29.0%' }} />
-                              <col style={{ width: '22.0%' }} />
-                              <col style={{ width: '37.5%' }} />
-                            </colgroup>
-                            <thead>
-                              <tr>
-                                <th className="border border-black px-2 py-1.5 text-center align-middle leading-tight whitespace-nowrap">
-                                  <div>SL.</div>
-                                  <div>NO.</div>
-                                </th>
-                                <th className="border border-black px-2 py-2 text-center align-middle whitespace-nowrap">
-                                  NAME OF THE SUBJECT
-                                </th>
-                                <th className="border border-black px-2 py-1.5 text-center align-middle leading-tight whitespace-nowrap">
-                                  <div>MARKS</div>
-                                  <div>OBTAINED</div>
-                                </th>
-                                <th className="border border-black px-2 py-2 text-center align-top whitespace-nowrap">
-                                  REMARKS
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {ptSubjects.map((detail, idx) => {
-                                const markStr =
-                                  detail.obtained === 'AB'
-                                    ? 'AB'
-                                    : detail.obtained !== null && detail.obtained !== undefined
-                                    ? String(detail.obtained)
-                                    : '-';
-                                const remarkText =
-                                  detail.remark ||
-                                  getDefaultSubjectRemark(detail.obtained, detail.maxMarks);
-
-                                return (
-                                  <tr key={detail.name}>
-                                    <td className="border border-black px-2 py-2 text-center align-middle font-bold">
-                                      {idx + 1}
-                                    </td>
-                                    <td className="border border-black px-2 py-2 text-center align-middle whitespace-nowrap font-bold">
-                                      {getPtSubjectDisplayName(detail.name)}
-                                    </td>
-                                    <td className="border border-black px-2 py-2 text-center align-middle font-bold">
-                                      {markStr}
-                                    </td>
-                                    <td className="border border-black px-2.5 py-2 text-left align-middle font-bold">
-                                      {remarkText}
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
-
-                          {/* Table 3: Summary Strip (TOTAL, PERCENTAGE, GRADE) */}
-                          <table
-                            data-testid="pt-summary-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black mb-7"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '14%' }} />
-                              <col style={{ width: '13%' }} />
-                              <col style={{ width: '19%' }} />
-                              <col style={{ width: '24%' }} />
-                              <col style={{ width: '16%' }} />
-                              <col style={{ width: '14%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  TOTAL:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {activeStudentResult.totalObtained}/{activeStudentResult.totalMax}
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  PERCENTAGE:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {ptPctStr}
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  GRADE:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {activeStudentResult.grade}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-
-                          {/* Table 4: Class Teacher's Remarks Box */}
-                          <table
-                            data-testid="pt-remarks-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '33%' }} />
-                              <col style={{ width: '67%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-2.5 text-left align-middle whitespace-nowrap">
-                                  CLASS TEACHER’S REMARKS:
-                                </td>
-                                <td className="border border-black px-2.5 py-2 text-left align-middle leading-snug">
-                                  {ctRemark}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-
-                      {/* =========================================================
-                          PAGE 2: GRADING SYSTEM & SIGNATURES (MATCHING SAMPLE PDF)
-                         ========================================================= */}
-                      <div
-                        data-testid="pt-report-card-page-2"
-                        className="a4-report-card-sheet w-full bg-white border border-slate-300 shadow-xl px-12 pt-11 pb-20 text-black font-aptos text-[14.5px]"
-                        style={{
-                          minHeight: '960px',
-                          pageBreakBefore: 'always',
-                          fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                          fontSize: '14.5px',
-                          fontWeight: 400,
-                          WebkitTextStroke: '0.35px currentColor',
-                        }}
-                      >
-                        {/* Centered Grading System Table (Single-Line Collapsed Borders matching Page 2 sample) */}
-                        <div className="flex justify-center">
-                          <table
-                            data-testid="pt-grading-system-table"
-                            className="w-[330px] text-[14.5px] font-bold font-aptos text-black border border-black"
-                            style={{
-                              borderCollapse: 'collapse',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '58%' }} />
-                              <col style={{ width: '42%' }} />
-                            </colgroup>
-                            <thead>
-                              <tr>
-                                <th colSpan={2} className="border border-black px-2 py-0.5 text-center">
-                                  Grading System
-                                </th>
-                              </tr>
-                              <tr>
-                                <th className="border border-black px-2 py-0.5 text-center">
-                                  Range of Marks
-                                </th>
-                                <th className="border border-black px-2 py-0.5 text-center">
-                                  Grade
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {REPORT_CARD_GRADING_SYSTEM.map((row) => (
-                                <tr key={row.grade}>
-                                  <td className="border border-black px-2 py-0.5 text-center">
-                                    {row.range}
-                                  </td>
-                                  <td className="border border-black px-2 py-0.5 text-center">
-                                    {row.grade}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-
-                        {/* Signatures Row - Symmetrically spaced across left, exact center, and right margins */}
-                        <div
-                          data-testid="pt-signatures-row"
-                          className="grid grid-cols-3 items-start w-full px-5 mt-28 text-center text-[14.5px] font-bold font-aptos text-black leading-snug"
-                          style={{
-                            fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                            fontSize: '14.5px',
-                          }}
-                        >
-                          <div className="justify-self-start text-center">
-                            <div>Signature of</div>
-                            <div>Class Teacher</div>
-                          </div>
-                          <div className="justify-self-center text-center">
-                            <div>Signature of</div>
-                            <div>Principal with Seal</div>
-                          </div>
-                          <div className="justify-self-end text-center">
-                            <div>Signature of</div>
-                            <div>Parent / Guardian</div>
-                          </div>
-                        </div>
-                      </div>
-                      </div>
-                    </div>
-                  );
-                })() : activeStudentResult ? (() => {
-                  const saProfile = getStudentPtProfile(activeStudentResult.student);
-                  const saPctStr = formatPtPercentage(
-                    activeStudentResult.totalObtained,
-                    activeStudentResult.totalMax
-                  );
-                  const hasAnySaMarks = activeStudentResult.subjectDetails.some(
-                    (s) => s.obtained !== null && s.obtained !== undefined
-                  );
-                  const saRemark =
-                    activeStudentResult.student.customRemarks &&
-                    activeStudentResult.student.customRemarks.trim().length > 0
-                      ? activeStudentResult.student.customRemarks.trim()
-                      : hasAnySaMarks
-                      ? getDefaultClassTeacherRemark(
-                          activeStudentResult.percentage,
-                          activeStudentResult.status
-                        )
-                      : '';
-                  const saHeading = (
-                    currentExamConfig.name ||
-                    getPtExamHeading(selectedExam)
-                  ).toUpperCase();
-                  const showBreakdownCols =
-                    selectedExam === 'SA-1' ||
-                    selectedExam === 'SA-2' ||
-                    activeStudentResult.subjectDetails.some(
-                      (d) =>
-                        Boolean(d.internalMax && d.internalMax > 0) &&
-                        Boolean(d.breakdown)
-                    );
-
-                  return (
-                    <div className="w-full overflow-x-auto pb-2">
-                      <div
-                        style={{
-                          transform:
-                            reportZoom === '80%'
-                              ? 'scale(0.8)'
-                              : reportZoom === '90%'
-                              ? 'scale(0.9)'
-                              : 'scale(1)',
-                          transformOrigin: 'top center',
-                          transition: 'transform 0.2s ease',
-                          fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                        }}
-                        id="report-card-print-area"
-                        className="printable-report-card w-full max-w-[794px] mx-auto flex flex-col gap-6 font-aptos text-black"
-                      >
-                      {/* =========================================================
-                          PAGE 1: OFFICIAL SVA REPORT CARD (SUMMATIVE ASSESSMENT)
-                         ========================================================= */}
-                      <div
-                        data-testid="sa-report-card-page-1"
-                        className="a4-report-card-sheet w-full bg-white border border-slate-300 shadow-xl px-4 sm:px-12 pt-6 sm:pt-8 pb-10 sm:pb-14 text-black font-aptos"
-                        style={{ minHeight: '1040px' }}
-                      >
-                        {/* Header with Crest on Left and School Identity Centered */}
-                        <div className="relative pb-2.5 border-b-[1.5px] border-black text-center">
-                          <div className="absolute left-4 top-0.5">
-                            <Image
-                              src={SCHOOL_LOGO_SRC}
-                              alt="Saraswati Vidya Academy Crest"
-                              width={68}
-                              height={68}
-                              className="w-[54px] h-[54px] object-contain"
-                              priority
-                            />
-                          </div>
-                          <div className="pl-10">
-                            <h2
-                              className="font-rockwell-eb text-[33.5px] leading-[1.12] tracking-normal text-[#27457B] whitespace-nowrap"
-                              style={{
-                                fontFamily: "'Rockwell Extra Bold', 'Rockwell', Georgia, serif",
-                                fontWeight: 800,
-                                fontSynthesis: 'none',
-                              }}
-                            >
-                              {SVA_EXAM_INFO.schoolName}
-                            </h2>
-                            <p
-                              className="text-[11.25px] font-bold text-black mt-0.5 leading-snug"
-                              style={{
-                                fontFamily: "'Montserrat', 'Aptos', 'Calibri', sans-serif",
-                                fontWeight: 700,
-                              }}
-                            >
-                              CBSE Affiliation No. {SVA_EXAM_INFO.affiliationNo}, School Code. {SVA_EXAM_INFO.schoolCode}, UDISE No. {SVA_EXAM_INFO.udiseNo}
-                            </p>
-                            <p
-                              className="text-[14.5px] font-normal text-black leading-snug"
-                              style={{
-                                fontFamily: "'Calibri', 'Aptos', sans-serif",
-                              }}
-                            >
-                              Address: {SVA_EXAM_INFO.schoolAddress}
-                            </p>
-                            <p
-                              className="text-[14.5px] font-normal text-black leading-snug"
-                              style={{
-                                fontFamily: "'Calibri', 'Aptos', sans-serif",
-                              }}
-                            >
-                              Email Id:{' '}
-                              <a
-                                href={`mailto:${SVA_EXAM_INFO.schoolEmail}`}
-                                className="text-[#0000FF] underline"
-                              >
-                                {SVA_EXAM_INFO.schoolEmail}
-                              </a>
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* SA Report Card Body Below Header: Aptos 11pt (14.5px) */}
-                        <div
-                          data-testid="sa-report-card-body"
-                          className="font-aptos text-[14.5px] text-black"
-                          style={{
-                            fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                            fontSize: '14.5px',
-                            fontWeight: 400,
-                            WebkitTextStroke: '0.35px currentColor',
-                          }}
-                        >
-                          {/* REPORT CARD & EXAM HEADING */}
-                          <div className="text-center mt-2.5 mb-2.5">
-                            <div className="text-[15px] font-bold font-aptos uppercase tracking-normal text-black leading-snug">
-                              REPORT CARD
-                            </div>
-                            <div
-                              data-testid="sa-report-card-heading"
-                              className="text-[20px] font-bold font-aptos uppercase tracking-normal text-black leading-snug mt-0.5"
-                            >
-                              {saHeading}
-                            </div>
-                          </div>
-
-                          {/* Table 1: Student Particulars Box (10-column double-bordered framed table) */}
-                          <table
-                            data-testid="sa-student-particulars-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black mb-5"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '11.5%' }} />
-                              <col style={{ width: '14.0%' }} />
-                              <col style={{ width: '15.0%' }} />
-                              <col style={{ width: '3.0%' }} />
-                              <col style={{ width: '11.0%' }} />
-                              <col style={{ width: '8.0%' }} />
-                              <col style={{ width: '7.0%' }} />
-                              <col style={{ width: '6.0%' }} />
-                              <col style={{ width: '8.0%' }} />
-                              <col style={{ width: '16.5%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  Roll No.
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left">
-                                  {saProfile.rollNoDisplay}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Class &amp; Section:
-                                </td>
-                                <td
-                                  colSpan={3}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  {saProfile.classSectionDisplay}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  DOB:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {saProfile.dobDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Name of the Student:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {activeStudentResult.student.name}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Father’s Name:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {saProfile.fatherNameDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Mother’s Name:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {saProfile.motherNameDisplay}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  House:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {saProfile.house}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Height:
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  {saProfile.height}
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Weight:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  {saProfile.weight}
-                                </td>
-                              </tr>
-                              <tr>
-                                <td
-                                  colSpan={2}
-                                  className="border border-black px-2 py-1.5 text-left whitespace-nowrap"
-                                >
-                                  Attendance:
-                                </td>
-                                <td colSpan={8} className="border border-black px-2 py-1.5 text-left">
-                                  {saProfile.attendance}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-
-                          {/* Table 2: Scholastic Marks Table (Double-bordered framed table) */}
-                          <table
-                            data-testid="sa-subjects-table"
-                            className="w-full text-[13.5px] font-bold font-aptos text-black border border-black mb-7"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '13.5px',
-                            }}
-                          >
-                            <thead>
-                              <tr>
-                                <th className="border border-black px-1.5 py-1.5 text-center align-middle leading-tight whitespace-nowrap w-[8%]">
-                                  <div>SL.</div>
-                                  <div>NO.</div>
-                                </th>
-                                <th className="border border-black px-2 py-1.5 text-center align-middle whitespace-nowrap w-[21%]">
-                                  NAME OF THE SUBJECT
-                                </th>
-                                {showBreakdownCols && (
-                                  <>
-                                    <th className="border border-black px-1.5 py-1.5 text-center align-middle whitespace-nowrap w-[10%]">
-                                      INTERNAL
-                                    </th>
-                                    <th className="border border-black px-1.5 py-1.5 text-center align-middle whitespace-nowrap w-[10%]">
-                                      EXAM
-                                    </th>
-                                  </>
-                                )}
-                                <th className="border border-black px-1.5 py-1.5 text-center align-middle whitespace-nowrap w-[8%]">
-                                  MAX
-                                </th>
-                                <th className="border border-black px-1.5 py-1.5 text-center align-middle whitespace-nowrap w-[11%]">
-                                  OBTAINED
-                                </th>
-                                <th className="border border-black px-1.5 py-1.5 text-center align-middle whitespace-nowrap w-[8%]">
-                                  GRADE
-                                </th>
-                                <th className="border border-black px-2 py-1.5 text-center align-middle whitespace-nowrap">
-                                  REMARKS
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {activeStudentResult.subjectDetails.map((detail, idx) => {
-                                const internalLabel =
-                                  detail.internalMax && detail.internalMax > 0 && detail.breakdown
-                                    ? `${detail.internalObtained ?? '-'}/${detail.internalMax}`
-                                    : '-';
-                                const writtenLabel =
-                                  detail.mainMax && detail.mainMax > 0 && detail.breakdown
-                                    ? `${detail.mainObtained ?? '-'}/${detail.mainMax}`
-                                    : '-';
-                                const markStr =
-                                  detail.obtained === 'AB'
-                                    ? 'AB'
-                                    : detail.obtained !== null && detail.obtained !== undefined
-                                    ? String(detail.obtained)
-                                    : '-';
-                                const remarkText =
-                                  detail.remark ||
-                                  getDefaultSubjectRemark(detail.obtained, detail.maxMarks);
-
-                                return (
-                                  <tr key={detail.name}>
-                                    <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                      {idx + 1}
-                                    </td>
-                                    <td className="border border-black px-2 py-1.5 text-center align-middle whitespace-nowrap font-bold">
-                                      {getPtSubjectDisplayName(detail.name)}
-                                    </td>
-                                    {showBreakdownCols && (
-                                      <>
-                                        <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                          {internalLabel}
-                                        </td>
-                                        <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                          {writtenLabel}
-                                        </td>
-                                      </>
-                                    )}
-                                    <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                      {detail.maxMarks}
-                                    </td>
-                                    <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                      {markStr}
-                                    </td>
-                                    <td className="border border-black px-1.5 py-1.5 text-center align-middle font-bold">
-                                      {detail.grade}
-                                    </td>
-                                    <td className="border border-black px-2 py-1.5 text-left align-middle font-bold">
-                                      {remarkText}
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
-
-                          {/* Table 3: Summary Strip (TOTAL, PERCENTAGE, GRADE) */}
-                          <table
-                            data-testid="sa-summary-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black mb-7"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '14%' }} />
-                              <col style={{ width: '13%' }} />
-                              <col style={{ width: '19%' }} />
-                              <col style={{ width: '24%' }} />
-                              <col style={{ width: '16%' }} />
-                              <col style={{ width: '14%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  TOTAL:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {activeStudentResult.totalObtained}/{activeStudentResult.totalMax}
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  PERCENTAGE:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {saPctStr}
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-left whitespace-nowrap">
-                                  GRADE:
-                                </td>
-                                <td className="border border-black px-2 py-1.5 text-center whitespace-nowrap">
-                                  {activeStudentResult.grade}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-
-                          {/* Table 4: Class Teacher's Remarks Box */}
-                          <table
-                            data-testid="sa-remarks-table"
-                            className="w-full text-[14.5px] font-bold font-aptos text-black border border-black"
-                            style={{
-                              borderCollapse: 'separate',
-                              borderSpacing: '1.5px',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '33%' }} />
-                              <col style={{ width: '67%' }} />
-                            </colgroup>
-                            <tbody>
-                              <tr>
-                                <td className="border border-black px-2 py-2.5 text-left align-middle whitespace-nowrap">
-                                  CLASS TEACHER’S REMARKS:
-                                </td>
-                                <td className="border border-black px-2.5 py-2 text-left align-middle leading-snug">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span>{saRemark}</span>
-                                    {userRole === 'admin' && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setActiveTab('remarks')}
-                                        className="shrink-0 text-[12px] font-medium text-blue-600 hover:text-blue-700 hover:underline print:hidden no-print"
-                                        style={{ WebkitTextStroke: '0px' }}
-                                      >
-                                        Edit Remarks →
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-
-                      {/* =========================================================
-                          PAGE 2: GRADING SYSTEM & SIGNATURES (MATCHING SAMPLE PDF)
-                         ========================================================= */}
-                      <div
-                        data-testid="sa-report-card-page-2"
-                        className="a4-report-card-sheet w-full bg-white border border-slate-300 shadow-xl px-12 pt-11 pb-20 text-black font-aptos text-[14.5px]"
-                        style={{
-                          minHeight: '960px',
-                          pageBreakBefore: 'always',
-                          fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                          fontSize: '14.5px',
-                          fontWeight: 400,
-                          WebkitTextStroke: '0.35px currentColor',
-                        }}
-                      >
-                        {/* Centered Grading System Table (Single-Line Collapsed Borders) */}
-                        <div className="flex justify-center">
-                          <table
-                            data-testid="sa-grading-system-table"
-                            className="w-[330px] text-[14.5px] font-bold font-aptos text-black border border-black"
-                            style={{
-                              borderCollapse: 'collapse',
-                              fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                              fontSize: '14.5px',
-                            }}
-                          >
-                            <colgroup>
-                              <col style={{ width: '58%' }} />
-                              <col style={{ width: '42%' }} />
-                            </colgroup>
-                            <thead>
-                              <tr>
-                                <th colSpan={2} className="border border-black px-2 py-0.5 text-center">
-                                  Grading System
-                                </th>
-                              </tr>
-                              <tr>
-                                <th className="border border-black px-2 py-0.5 text-center">
-                                  Range of Marks
-                                </th>
-                                <th className="border border-black px-2 py-0.5 text-center">
-                                  Grade
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {REPORT_CARD_GRADING_SYSTEM.map((row) => (
-                                <tr key={row.grade}>
-                                  <td className="border border-black px-2 py-0.5 text-center">
-                                    {row.range}
-                                  </td>
-                                  <td className="border border-black px-2 py-0.5 text-center">
-                                    {row.grade}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-
-                        {/* Official Signatures Section - Symmetrically spaced across left, exact center, and right margins */}
-                        <div
-                          data-testid="sa-signatures-row"
-                          className="grid grid-cols-3 items-start w-full px-5 mt-28 text-center text-[14.5px] font-bold font-aptos text-black leading-snug"
-                          style={{
-                            fontFamily: "'Aptos', 'Carlito', 'Calibri', 'Segoe UI', sans-serif",
-                            fontSize: '14.5px',
-                          }}
-                        >
-                          <div className="justify-self-start text-center">
-                            <div>Signature of</div>
-                            <div>Class Teacher</div>
-                          </div>
-                          <div className="justify-self-center text-center">
-                            <div>Signature of</div>
-                            <div>Principal with Seal</div>
-                          </div>
-                          <div className="justify-self-end text-center">
-                            <div>Signature of</div>
-                            <div>Parent / Guardian</div>
-                          </div>
-                        </div>
-                      </div>
-                      </div>
-                    </div>
-                  );
-                })() : (
-                  <div className="w-full max-w-[780px] bg-white border border-slate-200/90 rounded-xl p-12 text-center shadow-xs">
-                    <FileText className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                    <h3 className="text-sm font-semibold text-slate-800">No Student Selected</h3>
-                    <p className="text-xs text-slate-500 mt-1">No student record matches the current class or search filter. Select a student from the list on the left to preview their report card.</p>
-                  </div>
-                )}
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
+          <AppSelfHealingBoundary
+            scope="tab-reportcards"
+            moduleLabel="Report Cards"
+            inline
+            onSwitchSafeView={() => setActiveTab('spreadsheet')}
+          >
+            <ReportCardsTabPanel
+              schoolLogoSrc={SCHOOL_LOGO_SRC}
+              schoolExamInfo={activeExamInfo}
+              userRole={userRole}
+              teacherProfile={teacherProfile}
+              selectedExam={selectedExam}
+              liveExamId={liveExamId}
+              selectedClass={selectedClass}
+              selectedStudentId={selectedStudentId}
+              searchQuery={searchQuery}
+              reportZoom={reportZoom}
+              isExporting={isExporting}
+              isBatchPrintingMainView={isBatchPrintingMainView}
+              canViewFullReportCards={canViewFullReportCards}
+              activeSubjectRemarksOn={activeSubjectRemarksOn}
+              activeClassTeacherRemarksOn={activeClassTeacherRemarksOn}
+              activeCustomTemplateForSelectedExam={activeCustomTemplateForSelectedExam}
+              currentExamConfig={currentExamConfig}
+              examConfigs={examConfigs}
+              visibleExamConfigs={visibleExamConfigs}
+              visibleClassSections={visibleClassSections}
+              classCounts={classCounts}
+              classes={classes}
+              studentsTotalCount={students.length}
+              activeSubjects={activeSubjects}
+              processedStudents={processedStudents}
+              computedResults={computedResults}
+              computedResultsMap={computedResultsMap}
+              batchPrintMainResults={batchPrintMainResults}
+              activeStudentResult={activeStudentResult}
+              currentStudentIndex={currentStudentIndex}
+              examMarksStore={examMarksStore}
+              getClassGradeLabel={getClassGradeLabel}
+              getTeacherVisibleSubjectsForExamAndSection={getTeacherVisibleSubjectsForExamAndSection}
+              canManageSectionRoster={canManageSectionRoster}
+              onSelectExam={handleExamChange}
+              onSelectClass={(val) => {
+                if (!isStorageReadyRef.current) {
+                  userPickedClassBeforeReadyRef.current = val;
+                }
+                startTransition(() => {
+                  setSelectedClass(val);
+                  setExportClass(val);
+                  setCurrentPage(1);
+                });
+              }}
+              onSelectStudent={setSelectedStudentId}
+              onSearchChange={setSearchQuery}
+              onSetReportZoom={setReportZoom}
+              onPrevStudent={handlePrevStudent}
+              onNextStudent={handleNextStudent}
+              onEditStudent={setEditingStudent}
+              onGoToSpreadsheet={() => setActiveTab('spreadsheet')}
+              onGoToRemarks={handleOpenRemarksTab}
+              onToggleReportCardRemarks={handleToggleReportCardRemarks}
+              onResetCustomTemplateForExam={() => {
+                setExamTemplateAssignments((prev) => {
+                  const next = { ...prev };
+                  delete next[selectedExam];
+                  return next;
+                });
+                showToast(`Reverted ${selectedExam} to default SVA format.`);
+              }}
+              onRunBatchReportCardPdf={(targetResults, fileName, startMsg, doneMsg) => {
+                void runBatchReportCardPdf(targetResults, fileName, startMsg, doneMsg);
+              }}
+              onDownloadCurrentPdf={handleDownloadPDF}
+              onDownloadClassZip={handleDownloadClassZip}
+              onBatchPrintMainViewWithWebFonts={() => {
+                void handleBatchPrintMainViewWithWebFonts();
+              }}
+              onCopyParentShareSlip={handleCopyParentShareSlip}
+              onGoToPage3InRemarks={handleOpenPage3InRemarks}
+              showToast={showToast}
+            />
+          </AppSelfHealingBoundary>
         )}
 
 
@@ -9859,205 +8933,107 @@ export default function SchoolErpPage({
             VIEW 4: EXPORT MARKS TAB
            ======================================================== */}
         {effectiveActiveTab === 'export' && (
-          <div className="max-w-4xl mx-auto w-full space-y-6 pb-16">
-            {/* Page Header */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-                  Export Marks
-                </h1>
-                <p className="text-xs sm:text-sm text-slate-500 mt-0.5 font-normal">
-                  Download formatted Excel marksheets (.xlsx) for any exam, class, or subject.
-                </p>
-              </div>
-            </div>
-
-            {/* Main 3-Step Excel Marksheets Export Card */}
-            <div className="bg-white border border-slate-200/80 rounded-xl p-5 shadow-xs space-y-5">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-blue-600" />
-                  Download Excel Marksheets
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Choose the exam, class, and subjects you want in your Excel file.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                {/* Step 1: Choose Exam */}
-                <div className="bg-slate-50/60 p-3.5 rounded-xl border border-slate-200/80 space-y-2">
-                  <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[11px] flex items-center justify-center font-bold">
-                      1
-                    </span>
-                    Choose Exam
-                  </label>
-                  <CustomSelect
-                    fullWidth
-                    icon={<BookOpen className="w-3.5 h-3.5 text-slate-400" />}
-                    value={exportExam || selectedExam}
-                    onChange={(val) => {
-                      setExportExam(val);
-                      if (val !== selectedExam) {
-                        handleExamChange(val);
-                      }
-                    }}
-                    options={visibleExamConfigs.map((ex) => ({
-                      value: ex.id,
-                      label: ex.code || ex.id,
-                    }))}
-                  />
-                </div>
-
-                {/* Step 2: Choose Class */}
-                <div className="bg-slate-50/60 p-3.5 rounded-xl border border-slate-200/80 space-y-2">
-                  <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[11px] flex items-center justify-center font-bold">
-                      2
-                    </span>
-                    Choose Class
-                  </label>
-                  <CustomSelect
-                    fullWidth
-                    icon={<Layers className="w-3.5 h-3.5 text-slate-400" />}
-                    value={exportClass || (userRole === 'admin' ? 'all' : visibleClassSections[0] || '')}
-                    onChange={(val) => {
-                      if (!isStorageReadyRef.current) {
-                        userPickedClassBeforeReadyRef.current = val;
-                      }
-                      setExportClass(val);
-                      setSelectedClass(val);
-                      if (
-                        userRole === 'teacher' &&
-                        val !== 'all' &&
-                        getTeacherVisibleSubjectsForExamAndSection(selectedExam, val).length === 0
-                      ) {
-                        const fallbackExam = visibleExamConfigs.find(
-                          (ex) => getTeacherVisibleSubjectsForExamAndSection(ex.id, val).length > 0
-                        );
-                        if (fallbackExam && fallbackExam.id !== selectedExam) {
-                          handleExamChange(fallbackExam.id);
-                        }
-                      }
-                    }}
-                    options={[
-                      ...(userRole === 'admin' ? [{ value: 'all', label: 'All Classes' }] : []),
-                      ...visibleClassSections.map((c) => ({
-                        value: c,
-                        label: getClassGradeLabel(c),
-                      })),
-                    ]}
-                  />
-                </div>
-
-                {/* Step 3: Choose Subjects */}
-                <div className="bg-slate-50/60 p-3.5 rounded-xl border border-slate-200/80 space-y-2">
-                  <label className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[11px] flex items-center justify-center font-bold">
-                      3
-                    </span>
-                    Choose Subjects
-                  </label>
-                  <CustomSelect
-                    fullWidth
-                    icon={<Award className="w-3.5 h-3.5 text-slate-400" />}
-                    value={exportSubjectScope || 'all_consolidated'}
-                    onChange={(val) => setExportSubjectScope(val)}
-                    options={[
-                      ...(userRole === 'admin' || isClassTeacherOfSelectedClass
-                        ? [
-                            { value: 'all_consolidated', label: 'All Subjects' },
-                            { value: 'consolidated', label: 'Consolidated Sheet' },
-                          ]
-                        : []),
-                      ...activeSubjects.map((s) => ({
-                        value: s.name,
-                        label: s.name,
-                      })),
-                    ]}
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs text-slate-500">
-                  {userRole === 'teacher' &&
-                  (visibleClassSections.length === 0 ||
-                    exportClass === '__NONE__' ||
-                    selectedClass === '__NONE__') ? (
-                    <span>No classes or subjects are currently assigned to your account.</span>
-                  ) : (
-                    <>
-                      Ready to export:{' '}
-                      <strong className="text-slate-800">
-                        {exportExam || selectedExam}
-                      </strong>{' '}
-                      ·{' '}
-                      <strong className="text-slate-800">
-                        {exportClass === 'all' || !exportClass
-                          ? `All ${visibleClassSections.length} Classes`
-                          : getClassGradeLabel(exportClass)}
-                      </strong>{' '}
-                      ·{' '}
-                      <strong className="text-slate-800">
-                        {exportSubjectScope === 'consolidated'
-                          ? 'Consolidated Sheet'
-                          : exportSubjectScope === 'all_consolidated' || !exportSubjectScope
-                          ? `All ${activeSubjects.length} Subjects`
-                          : exportSubjectScope}
-                      </strong>
-                    </>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleCustomMatrixExport}
-                  disabled={
-                    userRole === 'teacher' &&
-                    (visibleClassSections.length === 0 ||
-                      exportClass === '__NONE__' ||
-                      selectedClass === '__NONE__')
-                  }
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-xs transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Excel File (.xlsx)</span>
-                </button>
-              </div>
-            </div>
-
-            <ReferenceSheetPreviewCard
-              students={exportStudentsList}
-              examConfig={examConfigs[exportExam || selectedExam] || baseExamConfig}
-              examId={exportExam || selectedExam}
-              classScope={
-                userRole === 'teacher' &&
-                (!exportClass || exportClass === 'all' || exportClass === '__NONE__')
-                  ? visibleClassSections[0] || '__NONE__'
-                  : exportClass || classes[0]?.section || 'Diamond'
-              }
-              classGrade={
-                exportClass && exportClass !== 'all' && exportClass !== '__NONE__'
-                  ? getClassNumberForSection(exportClass)
-                  : undefined
-              }
-              subjectScope={exportSubjectScope || 'all_consolidated'}
-              onSubjectScopeChange={(val) => setExportSubjectScope(val)}
-              allowedSubjectNames={
-                userRole === 'admin' ? undefined : activeSubjects.map((s) => s.name)
-              }
-              allowConsolidated={userRole === 'admin' || isClassTeacherOfSelectedClass}
+          <AppSelfHealingBoundary
+            scope="tab-export"
+            moduleLabel="Export Marks"
+            inline
+            onSwitchSafeView={() => setActiveTab('spreadsheet')}
+          >
+            <ExportMarksTabPanel
+              userRole={userRole}
+              selectedExam={selectedExam}
+              exportExam={exportExam}
+              liveExamId={liveExamId}
+              examConfigs={examConfigs}
+              baseExamConfig={baseExamConfig}
+              visibleExamConfigs={visibleExamConfigs}
+              selectedClass={selectedClass}
+              exportClass={exportClass}
+              visibleClassSections={visibleClassSections}
+              classes={classes}
+              exportSubjectScope={exportSubjectScope}
+              isClassTeacherOfSelectedClass={isClassTeacherOfSelectedClass}
+              activeSubjects={activeSubjects}
+              exportStudentsList={exportStudentsList}
+              getClassGradeLabel={getClassGradeLabel}
+              getClassNumberForSection={getClassNumberForSection}
+              getTeacherVisibleSubjectsForExamAndSection={getTeacherVisibleSubjectsForExamAndSection}
+              onExportExamChange={setExportExam}
+              onExportClassChange={(val) => {
+                if (!isStorageReadyRef.current) {
+                  userPickedClassBeforeReadyRef.current = val;
+                }
+                setExportClass(val);
+                setSelectedClass(val);
+              }}
+              onExportSubjectScopeChange={setExportSubjectScope}
+              onSelectExam={handleExamChange}
+              onDownloadExcel={handleCustomMatrixExport}
             />
-          </div>
+          </AppSelfHealingBoundary>
+        )}
+
+        {/* ========================================================
+            VIEW: CLASS ANALYTICS & PROGRESS COMPARISON
+           ======================================================== */}
+        {effectiveActiveTab === 'analytics' && (
+          <AppSelfHealingBoundary
+            scope="tab-analytics"
+            moduleLabel="Class Analytics"
+            inline
+            onSwitchSafeView={() => setActiveTab('spreadsheet')}
+          >
+            <AnalyticsTabPanel
+              userRole={userRole}
+              teacherProfile={teacherProfile}
+              selectedClass={selectedClass}
+              selectedExam={selectedExam}
+              classes={classes}
+              visibleClassSections={visibleClassSections}
+              classCounts={classCounts}
+              students={students}
+              examConfigs={examConfigs}
+              visibleExamConfigs={visibleExamConfigs}
+              examMarksStore={examMarksStore}
+              examBreakdownsStore={examBreakdownsStore}
+              isClassTeacherOfSelectedClass={isClassTeacherOfSelectedClass}
+              allowedSubjectNamesForTeacher={
+                userRole === 'teacher' && !isClassTeacherOfSelectedClass
+                  ? editableSubjectsInSelectedClass.map((s) => s.name)
+                  : null
+              }
+              getClassGradeLabel={getClassGradeLabel}
+              onSelectClass={(val) => {
+                if (!isStorageReadyRef.current) {
+                  userPickedClassBeforeReadyRef.current = val;
+                }
+                setSelectedClass(val);
+                setExportClass(val);
+                setCurrentPage(1);
+              }}
+              onOpenStudentReportCard={(studentId, targetExId) => {
+                if (targetExId && targetExId !== selectedExam) {
+                  handleExamChange(targetExId);
+                }
+                setSelectedStudentId(studentId);
+                setActiveTab('reportcards', { studentId });
+              }}
+              onOpenMarksEntry={() => setActiveTab('spreadsheet')}
+            />
+          </AppSelfHealingBoundary>
         )}
 
         {/* ========================================================
             VIEW: CLASS TEACHER STUDENT INFO SHEET (CLASS TAB)
            ======================================================== */}
         {canAccessClassTab && classTeacherClassDef && effectiveActiveTab === 'class' && (
-          <div className="w-full min-w-0 max-w-7xl mx-auto pb-20">
+          <AppSelfHealingBoundary
+            scope="tab-class"
+            moduleLabel="Class Roster"
+            inline
+            onSwitchSafeView={() => setActiveTab('spreadsheet')}
+          >
+          <div className="erp-view-enter w-full min-w-0 max-w-7xl mx-auto pb-20">
             <StudentInfoSheet
               classDef={classTeacherClassDef}
               classes={[classTeacherClassDef]}
@@ -10075,782 +9051,48 @@ export default function SchoolErpPage({
               onBulkUpdateAttendanceOutOf={handleSheetBulkUpdateAttendanceOutOf}
               onAddStudent={handleSheetAddStudent}
               onDeleteStudent={handleSheetDeleteStudent}
+              onDataRefresh={handleSoftRefreshFromServer}
               showToast={showToast}
             />
           </div>
+          </AppSelfHealingBoundary>
         )}
 
-        {/* ========================================================
-            VIEW 5: ADMIN CONFIGURATION PANEL (SETTINGS - ADMIN ONLY)
-           ======================================================== */}
-        {userRole === 'admin' && effectiveActiveTab === 'admin' && (
-          <AdminConfigPanel
-            examConfigs={examConfigs}
-            activeExamId={selectedExam}
-            selectedClass={selectedClass}
-            classes={classes}
-            onAddClass={(grade, section) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const res = addClassDefinition(classes, grade, section);
-              if (res.error || !res.created) {
-                showToast(res.error || 'Could not add class');
-                return false;
-              }
-              setClasses(res.classes);
-              showToast(`Added class ${formatClassGradeShortLabel(res.classes, res.created.section)}`);
-              return true;
-            }}
-            onEditClass={(classId, nextGrade, nextSection) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const previousClass = classes.find((c) => c.id === classId);
-              pushUndoSnapshot(students);
-              const res = updateClassDefinition({
-                classes,
-                students,
-                examConfigs,
-                selectedClass,
-                exportClass,
-                classId,
-                nextGrade,
-                nextSection,
-              });
-              if (res.error) {
-                showToast(res.error);
-                return false;
-              }
-              setClasses(res.classes);
-              setStudents(res.students);
-              setExamConfigs(res.examConfigs);
-              if (res.selectedClass !== selectedClass) setSelectedClass(res.selectedClass);
-              if (res.exportClass !== exportClass) setExportClass(res.exportClass);
-              triggerAutoSync(res.students);
-              const trimmedNextSection = nextSection.trim();
-              if (previousClass && !sectionsMatch(previousClass.section, trimmedNextSection)) {
-                fetch('/api/users', {
-                  method: 'PATCH',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...getAdminAuthHeaders(),
-                  },
-                  body: JSON.stringify({
-                    action: 'renameClass',
-                    oldSection: previousClass.section,
-                    newSection: trimmedNextSection,
-                  }),
-                })
-                  .then((r) => {
-                    if (r.ok) setTeacherMappingsVersion((v) => v + 1);
-                  })
-                  .catch(() => {});
-              }
-              showToast(`Updated class ${formatClassGradeShortLabel(res.classes, trimmedNextSection)}`);
-              return true;
-            }}
-            onDeleteClass={(classId) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const deletedClass = classes.find((c) => c.id === classId);
-              pushUndoSnapshot(students);
-              const res = deleteClassDefinition({
-                classes,
-                students,
-                examConfigs,
-                examMarksStore,
-                examBreakdownsStore,
-                selectedClass,
-                exportClass,
-                classId,
-              });
-              if (res.error) {
-                showToast(res.error);
-                return false;
-              }
-              setClasses(res.classes);
-              setStudents(res.students);
-              setExamConfigs(res.examConfigs);
-              setExamMarksStore(res.examMarksStore);
-              setExamBreakdownsStore(res.examBreakdownsStore);
-              setSelectedClass(res.selectedClass);
-              setExportClass(res.exportClass);
-              triggerAutoSync(res.students);
-              if (deletedClass) {
-                fetch('/api/users', {
-                  method: 'PATCH',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...getAdminAuthHeaders(),
-                  },
-                  body: JSON.stringify({
-                    action: 'deleteClass',
-                    section: deletedClass.section,
-                  }),
-                })
-                  .then((r) => {
-                    if (r.ok) setTeacherMappingsVersion((v) => v + 1);
-                  })
-                  .catch(() => {});
-              }
-              showToast(
-                res.removedStudentsCount > 0
-                  ? `Deleted class (${res.removedStudentsCount} students removed)`
-                  : 'Deleted class'
-              );
-              return true;
-            }}
-            onAddStudentFromSettings={handleSheetAddStudent}
-            onUpdateStudent={handleSheetUpdateStudent}
-            onUpdateStudentsBatch={handleSheetUpdateStudentsBatch}
-            onAddStudentsBatch={handleSheetAddStudentsBatch}
-            onBulkImportStudents={handleSheetBulkImportStudents}
-            onBulkUpdateAttendanceOutOf={handleSheetBulkUpdateAttendanceOutOf}
-            onDeleteStudent={handleSheetDeleteStudent}
-            onUpdateExamConfig={(examId, updated, classScope) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const prevExamCfg = examConfigs[examId] || INITIAL_EXAM_CONFIGS[examId];
-              setExamConfigs((prev) => ({
-                ...prev,
-                [examId]: updated,
-              }));
-
-              const currentStoreMarks = examMarksStore[examId] || {};
-              const currentStoreBds = examBreakdownsStore[examId] || {};
-              const updatedForStore = students.map((st) => {
-                const stSourceMarks =
-                  examId === selectedExam
-                    ? { ...st.marks }
-                    : currentStoreMarks[st.id]
-                    ? { ...currentStoreMarks[st.id] }
-                    : {};
-                const stSourceBds =
-                  examId === selectedExam
-                    ? { ...(st.breakdowns || {}) }
-                    : currentStoreBds[st.id]
-                    ? { ...currentStoreBds[st.id] }
-                    : {};
-
-                if (
-                  classScope &&
-                  classScope !== 'ALL' &&
-                  st.section !== classScope &&
-                  st.class !== classScope &&
-                  getClassGradeFromSection(st.section, classes) !== classScope
-                ) {
-                  return {
-                    ...st,
-                    marks: stSourceMarks,
-                    breakdowns: stSourceBds,
-                  };
-                }
-
-                const prevEffCfg = prevExamCfg
-                  ? getEffectiveExamConfigForClass(prevExamCfg, st.section, classes)
-                  : undefined;
-                const effectiveCfg = getEffectiveExamConfigForClass(updated, st.section, classes);
-                const nextMarks = { ...stSourceMarks };
-                const nextBreakdowns = { ...stSourceBds };
-
-                effectiveCfg.subjects.forEach((sub) => {
-                  const prevSub = prevEffCfg?.subjects.find(
-                    (ps) => ps.name.toLowerCase() === sub.name.toLowerCase()
-                  );
-                  const oldMax = prevSub?.maxMarks || (isPtExam(examId) ? 25 : 100);
-                  const newMax = sub.maxMarks || (isPtExam(examId) ? 25 : 100);
-
-                  if (sub.components && sub.components.length > 1) {
-                    let bd: SubjectBreakdown | undefined = nextBreakdowns[sub.name];
-                    if (!bd || oldMax !== newMax) {
-                      bd = syncBreakdownWithTotal(
-                        nextMarks[sub.name],
-                        sub.name,
-                        st.section,
-                        sub.components,
-                        bd
-                      );
-                    } else {
-                      // Ensure any edited component maxMarks clamp individual component values safely
-                      const clamped: SubjectBreakdown = { ...bd };
-                      sub.components.forEach((c) => {
-                        const val = clamped[c.key];
-                        if (typeof val === 'number' && val > c.maxMarks) {
-                          clamped[c.key] = c.maxMarks;
-                        }
-                      });
-                      bd = clamped;
-                    }
-                    if (bd) {
-                      nextBreakdowns[sub.name] = bd;
-                      nextMarks[sub.name] = computeSubjectTotalFromBreakdown(
-                        sub.name,
-                        st.section,
-                        bd,
-                        sub.components
-                      );
-                    } else {
-                      delete nextBreakdowns[sub.name];
-                    }
-                  } else {
-                    delete nextBreakdowns[sub.name];
-                    const curVal = nextMarks[sub.name];
-                    if (typeof curVal === 'number' && newMax > 0 && (oldMax !== newMax || curVal > newMax)) {
-                      const srcMax =
-                        curVal > oldMax
-                          ? curVal > 50
-                            ? 100
-                            : curVal > 25
-                            ? 50
-                            : 25
-                          : oldMax;
-                      nextMarks[sub.name] = Math.min(
-                        newMax,
-                        Math.max(0, Math.round((curVal / srcMax) * newMax))
-                      );
-                    } else if (
-                      (curVal === undefined || curVal === null) &&
-                      isPtExam(examId) &&
-                      hasCsInPtExam(st.section)
-                    ) {
-                      const baseSt = ALL_SVA_STUDENTS.find((b) => b.id === st.id);
-                      const baseVal =
-                        (examId === selectedExam ? st.marks[sub.name] : undefined) ??
-                        baseSt?.marks[sub.name];
-                      if (typeof baseVal === 'number') {
-                        const srcMax = baseVal > 50 ? 100 : baseVal > 25 ? 50 : 25;
-                        nextMarks[sub.name] = Math.min(
-                          newMax,
-                          Math.max(0, Math.round((baseVal / srcMax) * newMax))
-                        );
-                      }
-                    }
-                  }
-                });
-
-                return {
-                  ...st,
-                  marks: nextMarks,
-                  breakdowns: nextBreakdowns,
-                };
-              });
-
-              syncStoresForExam(examId, updatedForStore);
-
-              if (examId === selectedExam) {
-                studentsRef.current = updatedForStore;
-                setStudents(updatedForStore);
-                triggerAutoSync(updatedForStore, examId, updated);
-                const validSubNames = new Set(updated.subjects.map((s) => s.name.toLowerCase()));
-                if (
-                  selectedSubject !== 'all' &&
-                  selectedSubject !== 'consolidated' &&
-                  !validSubNames.has(selectedSubject.toLowerCase())
-                ) {
-                  setSelectedSubject('all');
-                }
-                if (
-                  selectedRemarkScope !== 'all' &&
-                  selectedRemarkScope !== 'class_teacher' &&
-                  !validSubNames.has(selectedRemarkScope.toLowerCase())
-                ) {
-                  setSelectedRemarkScope('all');
-                }
-                if (
-                  !validSubNames.has(uploadTargetSubject.toLowerCase()) &&
-                  updated.subjects[0]
-                ) {
-                  setUploadTargetSubject(updated.subjects[0].name);
-                }
-              } else {
-                triggerAutoSync(updatedForStore, examId, updated);
-              }
-              showToast(
-                `Updated ${updated.name}${
-                  classScope && classScope !== 'ALL' ? ` (${classScope})` : ' (All Classes)'
-                }`
-              );
-            }}
-            onApplyLinkedInternalExam={(targetExamId, targetSubjectScope, component, classScope) => {
-              const linkedExamId = component.linkedExamId;
-              if (!linkedExamId) return;
-              const maxMarks = component.maxMarks;
-              const compKey = component.key;
-              const sourceStore = examMarksStore[linkedExamId] || {};
-              const sourceExamCfg = examConfigs[linkedExamId];
-              const baseTargetCfg = examConfigs[targetExamId];
-              const targetStoreMarks = examMarksStore[targetExamId] || {};
-              const targetStoreBds = examBreakdownsStore[targetExamId] || {};
-              const targetSubNames =
-                targetSubjectScope === 'ALL' || targetSubjectScope === '__ALL__'
-                  ? (baseTargetCfg?.subjects || []).map((s) => s.name)
-                  : [targetSubjectScope];
-
-              const updatedTargetRoster = students.map((st) => {
-                const stTargetMarks =
-                  targetExamId === selectedExam
-                    ? { ...st.marks }
-                    : targetStoreMarks[st.id]
-                    ? { ...targetStoreMarks[st.id] }
-                    : {};
-                const stTargetBds =
-                  targetExamId === selectedExam
-                    ? { ...(st.breakdowns || {}) }
-                    : targetStoreBds[st.id]
-                    ? { ...targetStoreBds[st.id] }
-                    : {};
-
-                if (
-                  classScope &&
-                  classScope !== 'ALL' &&
-                  st.section !== classScope &&
-                  st.class !== classScope &&
-                  getClassGradeFromSection(st.section, classes) !== classScope
-                ) {
-                  return {
-                    ...st,
-                    marks: stTargetMarks,
-                    breakdowns: stTargetBds,
-                  };
-                }
-                const stSourceMarks =
-                  linkedExamId === selectedExam ? st.marks : sourceStore[st.id] || {};
-                const nextBreakdowns = { ...stTargetBds };
-                const nextMarks = { ...stTargetMarks };
-                const effectiveSourceCfg = sourceExamCfg
-                  ? getEffectiveExamConfigForClass(sourceExamCfg, st.section)
-                  : undefined;
-                const effectiveTargetCfg = baseTargetCfg
-                  ? getEffectiveExamConfigForClass(baseTargetCfg, st.section)
-                  : undefined;
-
-                targetSubNames.forEach((subName) => {
-                  const srcMax =
-                    effectiveSourceCfg?.subjects.find((s) => s.name === subName)?.maxMarks || 20;
-                  const rawSrcMark = stSourceMarks[subName];
-                  const currentBd =
-                    nextBreakdowns[subName] ||
-                    generateDefaultBreakdown(nextMarks[subName], subName, st.section);
-
-                  const scaledVal: number | 'AB' | null =
-                    rawSrcMark === 'AB'
-                      ? 'AB'
-                      : typeof rawSrcMark === 'number'
-                      ? Math.min(maxMarks, Math.max(0, Math.round((rawSrcMark / srcMax) * maxMarks)))
-                      : currentBd[compKey] ?? null;
-
-                  const updatedBd: SubjectBreakdown = {
-                    ...currentBd,
-                    [compKey]: scaledVal,
-                  };
-                  nextBreakdowns[subName] = updatedBd;
-                  const subCfg = effectiveTargetCfg?.subjects.find(
-                    (s) => s.name === subName
-                  );
-                  nextMarks[subName] = computeSubjectTotalFromBreakdown(
-                    subName,
-                    st.section,
-                    updatedBd,
-                    subCfg?.components
-                  );
-                });
-
-                return {
-                  ...st,
-                  marks: nextMarks,
-                  breakdowns: nextBreakdowns,
-                };
-              });
-
-              syncStoresForExam(targetExamId, updatedTargetRoster);
-              if (targetExamId === selectedExam) {
-                setStudents(updatedTargetRoster);
-                triggerAutoSync(updatedTargetRoster);
-              }
-            }}
-            onRenameSubject={(examId, oldName, newName) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const migrated = migrateRenamedSubjectInStudents({
-                students: studentsRef.current,
-                examMarksStore: examMarksStoreRef.current,
-                examBreakdownsStore: examBreakdownsStoreRef.current,
-                examId,
-                activeExamId: selectedExamRef.current,
-                oldName,
-                newName,
-              });
-              studentsRef.current = migrated.students;
-              examMarksStoreRef.current = migrated.examMarksStore;
-              examBreakdownsStoreRef.current = migrated.examBreakdownsStore;
-              setStudents(migrated.students);
-              setExamMarksStore(migrated.examMarksStore);
-              setExamBreakdownsStore(migrated.examBreakdownsStore);
-              if (selectedSubject === oldName) {
-                setSelectedSubject(newName);
-              }
-              if (selectedRemarkScope === oldName) {
-                setSelectedRemarkScope(newName);
-              }
-              if (exportSubjectScope === oldName) {
-                setExportSubjectScope(newName);
-              }
-              if (uploadTargetSubject === oldName) {
-                setUploadTargetSubject(newName);
-              }
-              if (!subjectsMatch(oldName, newName)) {
-                fetch('/api/users', {
-                  method: 'PATCH',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...getAdminAuthHeaders(),
-                  },
-                  body: JSON.stringify({
-                    action: 'renameSubject',
-                    oldSubject: oldName,
-                    newSubject: newName,
-                  }),
-                })
-                  .then((r) => {
-                    if (r.ok) setTeacherMappingsVersion((v) => v + 1);
-                  })
-                  .catch(() => {});
-              }
-            }}
-            onCreateNewExam={(newExam) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const nextConfigs = {
-                ...examConfigs,
-                [newExam.id]: newExam,
-              };
-              setExamConfigs(nextConfigs);
-              handleExamChange(newExam.id, newExam);
-              showToast(`Created new test ${newExam.name}`);
-            }}
-            onDeleteExam={(examId) => {
-              if (!isStorageReadyRef.current) dirtyBeforeReadyRef.current = true;
-              const nextConfigs = { ...examConfigs };
-              delete nextConfigs[examId];
-              const remainingIds = Object.keys(nextConfigs);
-              const fallbackExamId = remainingIds[0] || '';
-              setExamConfigs(nextConfigs);
-              setExamMarksStore((prev) => {
-                const next = { ...prev };
-                delete next[examId];
-                return next;
-              });
-              setExamBreakdownsStore((prev) => {
-                const next = { ...prev };
-                delete next[examId];
-                return next;
-              });
-              if (selectedExam === examId && fallbackExamId) {
-                handleExamChange(fallbackExamId, nextConfigs[fallbackExamId]);
-              } else if (exportExam === examId && fallbackExamId) {
-                setExportExam(fallbackExamId);
-              }
-              showToast(`Deleted test ${examId}`);
-            }}
-            onSetActiveExam={(examId) => {
-              handleExamChange(examId);
-              showToast(`Activated test ${examId}`);
-            }}
-            onResetDefaults={async () => {
-              if (serverSaveTimerRef.current) {
-                clearTimeout(serverSaveTimerRef.current);
-                serverSaveTimerRef.current = null;
-              }
-              if (autoSyncTimerRef.current) {
-                clearTimeout(autoSyncTimerRef.current);
-                autoSyncTimerRef.current = null;
-              }
-              const fresh = createDefaultErpState(
-                INITIAL_EXAM_CONFIGS,
-                ALL_SVA_STUDENTS,
-                getDefaultClassNumberForSection
-              );
-              if (typeof window !== 'undefined') {
-                try {
-                  Object.values(SVA_STORAGE_KEYS).forEach((k) => localStorage.removeItem(k));
-                } catch {}
-              }
-              lastSyncedSnapshotRef.current = {
-                selectedClass: fresh.selectedClass,
-                selectedExam: fresh.selectedExam,
-                classes: fresh.classes,
-                examConfigs: fresh.examConfigs,
-                students: fresh.students,
-                examMarksStore: fresh.examMarksStore,
-                examBreakdownsStore: fresh.examBreakdownsStore,
-              };
-              dirtyBeforeReadyRef.current = false;
-              userPickedExamBeforeReadyRef.current = null;
-              userPickedClassBeforeReadyRef.current = null;
-              stateUpdatedAtRef.current = 0;
-              setClasses(fresh.classes);
-              setExamConfigs(fresh.examConfigs);
-              setStudents(fresh.students);
-              setExamMarksStore(fresh.examMarksStore);
-              setExamBreakdownsStore(fresh.examBreakdownsStore);
-              setSelectedExam(fresh.selectedExam);
-              setExportExam(fresh.selectedExam);
-              setSelectedClass(fresh.selectedClass);
-              setExportClass(fresh.selectedClass);
-              setSelectedSubject('all');
-              setSelectedRemarkScope('all');
-              setExportSubjectScope('all_consolidated');
-              setUploadTargetSubject('Science');
-              setUndoStack([]);
-              setRedoStack([]);
-              try {
-                await fetch('/api/erp-state', {
-                  method: 'DELETE',
-                  headers: { ...getAdminAuthHeaders() },
-                });
-              } catch {}
-              showToast('Reset exam configurations and storage to defaults');
-            }}
-            onOpenClearMarksRemarks={() =>
-              setClearModalState({
-                isOpen: true,
-                preset: 'all',
-                initialSection: 'all',
-                initialExam: 'ALL',
-              })
-            }
-            showToast={showToast}
-            spreadsheetId={LOCKED_SPREADSHEET_ID}
-            sheetsSyncStatus={sheetsSyncStatus}
-            lastSyncTime={lastSyncTime}
-            onGasUrlSaved={() => {
-              needsFullSheetSyncRef.current = true;
-              void flushPendingGoogleSheetSync();
-            }}
-            students={students}
-            exportExam={exportExam}
-            setExportExam={setExportExam}
-            exportClass={exportClass}
-            setExportClass={setExportClass}
-            exportSubjectScope={exportSubjectScope}
-            setExportSubjectScope={setExportSubjectScope}
-            onCustomMatrixExport={handleCustomMatrixExport}
-            svaAllClasses={dynamicClassSections}
-            svaSubjects={SVA_SUBJECTS}
-            getClassGradeLabel={getClassGradeLabel}
-            teacherMappingsVersion={teacherMappingsVersion}
-          />
-        )}
+        {/* Settings now lives on its own dedicated route (/settings) */}
           </>
         )}
       </main>
 
       {/* EDIT STUDENT PARTICULAR DRAWER / MODAL */}
-      {userRole === 'admin' && editingStudent && (
-        <div 
-          onClick={(e) => { if (e.target === e.currentTarget) setEditingStudent(null); }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
-        >
-          <div className="bg-white border border-slate-200/90 rounded-xl shadow-xl w-full max-w-md max-h-[90vh] overflow-y-auto p-4 sm:p-5 flex flex-col gap-3.5 animate-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-2.5 border-b border-slate-200/80">
-              <h3 className="text-sm font-semibold text-slate-900">Edit Student Details</h3>
-              <button
-                onClick={() => setEditingStudent(null)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-col gap-3 text-xs">
-              <div>
-                <label className="font-medium text-slate-700 block mb-1">Student Name</label>
-                <input
-                  type="text"
-                  value={editingStudent.name}
-                  onChange={(e) =>
-                    setEditingStudent({ ...editingStudent, name: e.target.value })
-                  }
-                  className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Roll No</label>
-                  <input
-                    type="text"
-                    value={editingStudent.rollNo}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, rollNo: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Class / Section</label>
-                  <CustomSelect
-                    fullWidth
-                    value={editingStudent.section}
-                    onChange={(val) =>
-                      setEditingStudent({ ...editingStudent, section: val })
-                    }
-                    options={dynamicClassSections.map((cls) => ({
-                      value: cls,
-                      label: getClassGradeLabel(cls),
-                    }))}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">DOB</label>
-                  <input
-                    type="date"
-                    value={editingStudent.dob || ''}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, dob: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">House</label>
-                  <select
-                    value={editingStudent.house || SVA_SCHOOL_HOUSES[0]}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, house: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs bg-white"
-                  >
-                    {SVA_SCHOOL_HOUSES.map((h) => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Father&apos;s Name</label>
-                  <input
-                    type="text"
-                    value={editingStudent.fatherName || ''}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, fatherName: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Mother&apos;s Name</label>
-                  <input
-                    type="text"
-                    value={editingStudent.motherName || ''}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, motherName: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Height (cm)</label>
-                  <input
-                    type="text"
-                    value={editingStudent.height ?? ''}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, height: e.target.value })
-                    }
-                    className="w-full px-2 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Weight (kg)</label>
-                  <input
-                    type="text"
-                    value={editingStudent.weight ?? ''}
-                    onChange={(e) =>
-                      setEditingStudent({ ...editingStudent, weight: e.target.value })
-                    }
-                    className="w-full px-2 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Attendance</label>
-                  <input
-                    type="text"
-                    value={parseAttendanceParts(editingStudent.attendance || getStudentPtProfile(editingStudent).attendance).present}
-                    onChange={(e) => {
-                      const outOf = parseAttendanceParts(editingStudent.attendance || getStudentPtProfile(editingStudent).attendance).outOf;
-                      setEditingStudent({
-                        ...editingStudent,
-                        attendance: formatAttendanceParts(e.target.value, outOf),
-                      });
-                    }}
-                    className="w-full px-2 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="font-medium text-slate-700 block mb-1">Out Of</label>
-                  <input
-                    type="text"
-                    value={parseAttendanceParts(editingStudent.attendance || getStudentPtProfile(editingStudent).attendance).outOf}
-                    onChange={(e) => {
-                      const present = parseAttendanceParts(editingStudent.attendance || getStudentPtProfile(editingStudent).attendance).present;
-                      setEditingStudent({
-                        ...editingStudent,
-                        attendance: formatAttendanceParts(present, e.target.value),
-                      });
-                    }}
-                    className="w-full px-2 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 text-xs font-mono"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="font-medium text-slate-700 block mb-1">Teacher Remarks</label>
-                <textarea
-                  rows={2}
-                  value={editingStudent.customRemarks || ''}
-                  onChange={(e) =>
-                    setEditingStudent({ ...editingStudent, customRemarks: e.target.value })
-                  }
-                  className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900 resize-none text-xs"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2.5 border-t border-slate-200/80 mt-1">
-                <button
-                  type="button"
-                  onClick={() => setEditingStudent(null)}
-                  className="px-3 py-1.5 font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    pushUndoSnapshot(students);
-                    const updatedStudent: StudentReportRow = {
-                      ...editingStudent,
-                      class: getClassNumberForSection(editingStudent.section),
-                    };
-                    const updated = students.map((s) =>
-                      s.id === updatedStudent.id ? updatedStudent : s
-                    );
-                    setStudents(updated);
-                    syncStoresForExam(selectedExam, updated);
-                    triggerAutoSync(updated);
-                    setEditingStudent(null);
-                    showToast(`Updated details for ${updatedStudent.name}`);
-                  }}
-                  className="px-3.5 py-1.5 font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors cursor-pointer"
-                >
-                  Save Changes
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {editingStudent && canManageSectionRoster(editingStudent.section) && (
+        <EditStudentModal
+          student={editingStudent}
+          userRole={userRole}
+          dynamicClassSections={dynamicClassSections}
+          getClassGradeLabel={getClassGradeLabel}
+          onChange={setEditingStudent}
+          onResizePhotoUpload={handleResizeStudentPhotoUpload}
+          onClose={() => setEditingStudent(null)}
+          onSave={() => {
+            pushUndoSnapshot(students);
+            const updatedStudent: StudentReportRow = {
+              ...editingStudent,
+              class: getClassNumberForSection(editingStudent.section),
+            };
+            const updated = students.map((s) =>
+              s.id === updatedStudent.id ? updatedStudent : s
+            );
+            setStudents(updated);
+            syncStoresForExam(selectedExam, updated);
+            sendInstantMarkDeltas(
+              [{ kind: 'student_upsert', student: updatedStudent }],
+              updated
+            );
+            triggerAutoSync(updated);
+            setEditingStudent(null);
+            showToast(`Updated details for ${updatedStudent.name}`);
+          }}
+        />
       )}
 
       {/* PASTE / EXCEL IMPORT MARKS MODAL */}
@@ -10880,6 +9122,12 @@ export default function SchoolErpPage({
             targetClass,
             targetSubject,
           }) => {
+            if (!isCurrentExamEditable) {
+              setUploadError(
+                `Locked exam (${selectedExam}): Teachers can only import marks into the Live Exam (${liveExamId}).`
+              );
+              return;
+            }
             const scopedImport = filterImportedStudentsForRole({
               previousStudents: students,
               candidateStudents: updatedStudents,
@@ -10898,6 +9146,14 @@ export default function SchoolErpPage({
             pushUndoSnapshot(students);
             setStudents(nextRoster);
             syncStoresForExam(selectedExam, nextRoster);
+            const pastedDeltas = buildDiffMarkDeltasForStudents({
+              prevStudents: students,
+              nextStudents: nextRoster,
+              examId: selectedExam,
+            });
+            if (pastedDeltas.length > 0) {
+              sendInstantMarkDeltas(pastedDeltas, nextRoster);
+            }
             triggerAutoSync(nextRoster);
             if (targetClass && targetClass !== 'all') {
               setSelectedClass(targetClass);
@@ -10929,98 +9185,7 @@ export default function SchoolErpPage({
 
       {/* KEYBOARD SHORTCUTS HELP MODAL */}
       {isShortcutsModalOpen && (
-        <div 
-          onClick={(e) => { if (e.target === e.currentTarget) setIsShortcutsModalOpen(false); }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-md p-4 animate-in fade-in duration-200"
-        >
-          <div className="bg-white border border-slate-200/90 rounded-2xl shadow-2xl shadow-slate-950/10 w-full max-w-lg p-6 flex flex-col gap-4 animate-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-              <div className="flex items-center gap-2">
-                <Keyboard className="w-5 h-5 text-slate-800" />
-                <h3 className="text-base font-bold text-slate-900">Excel Keyboard & Mouse Shortcuts</h3>
-              </div>
-              <button
-                onClick={() => setIsShortcutsModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded transition-colors cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-blue-500" /> Direct Cell Entry
-                </div>
-                <p className="text-slate-600 text-[11px]">Click cell & type to overwrite marks instantly.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-indigo-500" /> Cursor Editing
-                </div>
-                <p className="text-slate-600 text-[11px]">Click inside an active cell to place cursor & edit.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Move Down / Up</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Enter / Shift+Enter</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Save mark and move to adjacent student row.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Move Right / Left</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Tab / Shift+Tab</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Save mark and move to adjacent subject column.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Range Selection</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Shift + Arrows / Drag</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Select a block of cells for live stats & batch ops.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Clear Cells</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Del / Backspace</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Clear mark in current cell or entire range.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Copy Range</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Ctrl + C</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Copy selected range as TSV for Excel/Sheets.</p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
-                <div className="font-semibold text-slate-900 flex items-center justify-between">
-                  <span>Context Menu</span>
-                  <kbd className="px-1.5 py-0.5 bg-white border rounded font-mono text-[10px]">Right Click</kbd>
-                </div>
-                <p className="text-slate-600 text-[11px]">Open quick action menu for student report & details.</p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end pt-2 border-t border-slate-200">
-              <button
-                onClick={() => setIsShortcutsModalOpen(false)}
-                className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-colors cursor-pointer"
-              >
-                Got It
-              </button>
-            </div>
-          </div>
-        </div>
+        <KeyboardShortcutsModal onClose={() => setIsShortcutsModalOpen(false)} />
       )}
 
       {/* INTERNAL ASSESSMENT BREAKDOWN MODAL (Supports CBSE 80+20 and Class 9 Hindi Listening/Speaking/Project/SA) */}
@@ -11032,7 +9197,8 @@ export default function SchoolErpPage({
           components={
             getEffectiveExamConfigForClass(
               baseExamConfig,
-              internalModalData.student.section
+              internalModalData.student.section,
+              classes
             ).subjects.find(
               (s) => s.name.toLowerCase() === internalModalData.subjectName.toLowerCase()
             )?.components
@@ -11065,6 +9231,7 @@ export default function SchoolErpPage({
               examConfigs,
               examMarksStore,
               examBreakdownsStore,
+              examRemarksStore,
               selectedStudentId,
               options,
             });
@@ -11075,78 +9242,197 @@ export default function SchoolErpPage({
               updatedAt: clearedUpdatedAt,
               selectedClass,
               selectedExam,
+              liveExamId,
               classes,
               examConfigs,
               students: result.students,
               examMarksStore: result.examMarksStore,
               examBreakdownsStore: result.examBreakdownsStore,
+              examRemarksStore: result.examRemarksStore,
             };
             stateUpdatedAtRef.current = clearedUpdatedAt;
             lastSyncedSnapshotRef.current = {
               selectedClass,
               selectedExam,
+              liveExamId,
               classes,
               examConfigs,
               students: result.students,
               examMarksStore: result.examMarksStore,
               examBreakdownsStore: result.examBreakdownsStore,
+              examRemarksStore: result.examRemarksStore,
             };
             examMarksStoreRef.current = result.examMarksStore;
             examBreakdownsStoreRef.current = result.examBreakdownsStore;
+            examRemarksStoreRef.current = result.examRemarksStore;
             studentsRef.current = result.students;
             setExamMarksStore(result.examMarksStore);
             setExamBreakdownsStore(result.examBreakdownsStore);
+            setExamRemarksStore(result.examRemarksStore);
             setStudents(result.students);
             if (result.selectedStudentId !== selectedStudentId) {
               setSelectedStudentId(result.selectedStudentId);
             }
             setClearModalState(null);
             writeStateToLocalStorage(clearedState);
-            void persistToBackend(clearedState, true);
-
-            const affectedExamIds =
-              options.targetExam === 'ALL' || options.removeStudents
-                ? Object.keys(examConfigs)
-                : [options.targetExam];
-            if (affectedExamIds.length > 1) {
-              setSheetsSyncStatus('syncing');
-              GasSyncService.pushAllExams({
-                students: result.students,
-                selectedExam,
-                selectedClass,
-                examConfigs,
-                examMarksStore: result.examMarksStore,
-                examBreakdownsStore: result.examBreakdownsStore,
-                classes,
-                examIdsToPush: affectedExamIds,
-                skipCloudBackup: true,
-              })
-                .then((res) => {
-                  if (res.success) {
-                    setSheetsSyncStatus('synced');
-                    setLastSyncTime(
-                      new Date().toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })
-                    );
-                  } else {
-                    needsFullSheetSyncRef.current = true;
-                    setSheetsSyncStatus('error');
-                  }
-                })
-                .catch(() => {
-                  needsFullSheetSyncRef.current = true;
-                  setSheetsSyncStatus('error');
-                });
-            } else {
-              triggerAutoSync(result.students);
-            }
+            void persistToBackend(clearedState, true, {
+              dirtyExams: options.targetExam === 'ALL' ? ['*'] : [options.targetExam],
+              forceOverwrite: true,
+            });
             showToast(result.summaryMessage);
           }}
         />
       )}
+
+      {/* MOBILE THUMB-ZONE BOTTOM NAVIGATION BAR (48px+ touch targets, single-line labels, <=15% sticky chrome) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200/80 pb-safe no-print"
+      >
+        <div className="flex items-center overflow-x-auto no-scrollbar h-[56px] px-1">
+          {isSpecialistTeacher ? (
+            <Link
+              href="/remarks"
+              onClick={flushBufferedMarkDeltas}
+              aria-current="page"
+              className="relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 text-blue-600 font-semibold"
+            >
+              <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+              <MessageSquareText className="w-[18px] h-[18px]" />
+              <span className="truncate max-w-full">Page 3 Remarks</span>
+            </Link>
+          ) : (
+            <>
+              <Link
+                href="/"
+                onClick={flushBufferedMarkDeltas}
+                aria-current={effectiveActiveTab === 'spreadsheet' ? 'page' : undefined}
+                className={`relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveActiveTab === 'spreadsheet'
+                    ? 'text-blue-600 font-semibold'
+                    : 'text-slate-500 font-medium'
+                }`}
+              >
+                {effectiveActiveTab === 'spreadsheet' && (
+                  <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                )}
+                <FileSpreadsheet className="w-[18px] h-[18px]" />
+                <span className="truncate max-w-full">Marks</span>
+              </Link>
+
+              {canAccessClassTab && (
+                <Link
+                  href="/class"
+                  onClick={flushBufferedMarkDeltas}
+                  aria-current={effectiveActiveTab === 'class' ? 'page' : undefined}
+                  className={`relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                    effectiveActiveTab === 'class'
+                      ? 'text-blue-600 font-semibold'
+                      : 'text-slate-500 font-medium'
+                  }`}
+                >
+                  {effectiveActiveTab === 'class' && (
+                    <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                  )}
+                  <Users className="w-[18px] h-[18px]" />
+                  <span className="truncate max-w-full">Class</span>
+                </Link>
+              )}
+
+              <Link
+                href="/remarks"
+                onClick={flushBufferedMarkDeltas}
+                aria-current={effectiveActiveTab === 'remarks' ? 'page' : undefined}
+                className={`relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveActiveTab === 'remarks'
+                    ? 'text-blue-600 font-semibold'
+                    : 'text-slate-500 font-medium'
+                }`}
+              >
+                {effectiveActiveTab === 'remarks' && (
+                  <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                )}
+                <MessageSquareText className="w-[18px] h-[18px]" />
+                <span className="truncate max-w-full">Remarks</span>
+              </Link>
+
+              <Link
+                href="/analytics"
+                onClick={flushBufferedMarkDeltas}
+                aria-current={effectiveActiveTab === 'analytics' ? 'page' : undefined}
+                className={`relative flex-1 min-w-[56px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveActiveTab === 'analytics'
+                    ? 'text-blue-600 font-semibold'
+                    : 'text-slate-500 font-medium'
+                }`}
+              >
+                {effectiveActiveTab === 'analytics' && (
+                  <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                )}
+                <BarChart3 className="w-[18px] h-[18px]" />
+                <span className="truncate max-w-full">Analytics</span>
+              </Link>
+
+              <Link
+                href="/report-cards"
+                onClick={flushBufferedMarkDeltas}
+                aria-current={effectiveActiveTab === 'reportcards' ? 'page' : undefined}
+                className={`relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveActiveTab === 'reportcards'
+                    ? 'text-blue-600 font-semibold'
+                    : 'text-slate-500 font-medium'
+                }`}
+              >
+                {effectiveActiveTab === 'reportcards' && (
+                  <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                )}
+                <FileText className="w-[18px] h-[18px]" />
+                <span className="truncate max-w-full">Reports</span>
+              </Link>
+
+              <Link
+                href="/export"
+                onClick={flushBufferedMarkDeltas}
+                aria-current={effectiveActiveTab === 'export' ? 'page' : undefined}
+                className={`relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveActiveTab === 'export'
+                    ? 'text-blue-600 font-semibold'
+                    : 'text-slate-500 font-medium'
+                }`}
+              >
+                {effectiveActiveTab === 'export' && (
+                  <span className="absolute top-[3px] w-6 h-0.5 bg-blue-600 rounded-full" />
+                )}
+                <Download className="w-[18px] h-[18px]" />
+                <span className="truncate max-w-full">Export</span>
+              </Link>
+
+              {userRole === 'admin' && (
+                <>
+                  <Link
+                    href={`/designer?exam=${encodeURIComponent(selectedExam)}`}
+                    prefetch={false}
+                    onClick={flushBufferedMarkDeltas}
+                    className="relative flex-1 min-w-[56px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] text-slate-500 font-medium whitespace-nowrap shrink-0"
+                  >
+                    <Paintbrush className="w-[18px] h-[18px]" />
+                    <span className="truncate max-w-full">Designer</span>
+                  </Link>
+                  <Link
+                    href="/settings"
+                    prefetch={false}
+                    onClick={flushBufferedMarkDeltas}
+                    className="relative flex-1 min-w-[54px] min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] text-slate-500 font-medium whitespace-nowrap shrink-0"
+                  >
+                    <Settings className="w-[18px] h-[18px]" />
+                    <span className="truncate max-w-full">Settings</span>
+                  </Link>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </nav>
     </div>
   );
 }
